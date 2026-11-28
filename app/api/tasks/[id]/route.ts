@@ -15,22 +15,16 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
 
     console.log("Updating task with data:", { title, description, start_date, end_date, status, priority, recurring, start_time: body.start_time })
 
-    const updatePayload: Record<string, any> = {
-      title,
-      description,
-      start_date,
-      end_date,
-      status,
-      priority,
-      recurring,
-    }
-
-    if (body.start_time !== undefined) {
-      updatePayload.start_time = body.start_time
-    }
-    if (body.end_time !== undefined) {
-      updatePayload.end_time = body.end_time
-    }
+    const updatePayload: Record<string, any> = {}
+    if (title !== undefined) updatePayload.title = title
+    if (description !== undefined) updatePayload.description = description
+    if (start_date !== undefined) updatePayload.start_date = start_date
+    if (end_date !== undefined) updatePayload.end_date = end_date
+    if (status !== undefined) updatePayload.status = status
+    if (priority !== undefined) updatePayload.priority = priority
+    if (recurring !== undefined) updatePayload.recurring = recurring
+    if (body.start_time !== undefined) updatePayload.start_time = body.start_time
+    if (body.end_time !== undefined) updatePayload.end_time = body.end_time
 
     let { data: task, error } = await supabase
       .from("tasks")
@@ -43,14 +37,20 @@ export async function PUT(request: NextRequest, { params }: { params: Promise<{ 
     if (error && error.message && (error.message.includes("end_time") || error.message.includes("start_time"))) {
       if (error.message.includes("end_time")) delete updatePayload.end_time
       if (error.message.includes("start_time")) delete updatePayload.start_time
-      const retry = await supabase
-        .from("tasks")
-        .update(updatePayload)
-        .eq("id", id)
-        .select()
-        .single()
-      task = retry.data
-      error = retry.error
+      if (Object.keys(updatePayload).length > 0) {
+        const retry = await supabase
+          .from("tasks")
+          .update(updatePayload)
+          .eq("id", id)
+          .select()
+          .single()
+        task = retry.data
+        error = retry.error
+      } else {
+        const fetched = await supabase.from("tasks").select().eq("id", id).single()
+        task = fetched.data
+        error = fetched.error
+      }
     }
 
     if (error) {

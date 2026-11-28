@@ -23,8 +23,12 @@ export async function POST(request: NextRequest) {
       if (error && error.message && (error.message.includes("end_time") || error.message.includes("start_time"))) {
         if (error.message.includes("end_time")) delete payload.end_time
         if (error.message.includes("start_time")) delete payload.start_time
-        const retry = await supabase.from("tasks").update(payload).eq("id", item.id)
-        error = retry.error
+        if (Object.keys(payload).length > 0) {
+          const retry = await supabase.from("tasks").update(payload).eq("id", item.id)
+          error = retry.error
+        } else {
+          error = null
+        }
       }
 
       if (error) {

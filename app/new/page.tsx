@@ -77,8 +77,9 @@ const GRID_TEMPLATE = "56px repeat(7, minmax(140px, 1fr))"
 
 // Deterministic slots for card loading skeleton shimmer
 const SKELETON_SLOTS: Record<string, number[]> = {
-  "10:00": [0, 2, 4], // Mon, Wed, Fri
-  "11:00": [1, 3],    // Tue, Thu
+  "09:00": [0, 2, 4], // Mon, Wed, Fri
+  "10:00": [1, 3],    // Tue, Thu
+  "11:00": [0, 2],    // Mon, Wed
   "13:00": [0, 3],    // Mon, Thu
   "14:00": [1, 4],    // Tue, Fri
   "15:00": [2, 3],    // Wed, Thu
@@ -86,8 +87,9 @@ const SKELETON_SLOTS: Record<string, number[]> = {
   "17:00": [1, 2],    // Tue, Wed
 }
 
-// Time slots after 09:00
+// Unified Morning (09:00 - 11:00) & Afternoon (13:00 - 17:00) time slots
 const MORNING_TIME_SLOTS = [
+  { slot: "09:00", label: "09:00", timeText: "09:00AM - 10:00AM" },
   { slot: "10:00", label: "10:00", timeText: "10:00AM - 11:00AM" },
   { slot: "11:00", label: "11:00", timeText: "11:00AM - 12:00PM" },
 ]
@@ -102,11 +104,13 @@ const AFTERNOON_TIME_SLOTS = [
 
 const REMAINING_TIME_SLOTS = [...MORNING_TIME_SLOTS, ...AFTERNOON_TIME_SLOTS]
 
-const MORNING_SLOTS = ["10:00", "11:00"]
+const MORNING_SLOTS = ["09:00", "10:00", "11:00"]
 const AFTERNOON_SLOTS = ["13:00", "14:00", "15:00", "16:00", "17:00"]
+const ALL_SLOTS = [...MORNING_SLOTS, ...AFTERNOON_SLOTS]
 
 function getTaskOccupiedSlots(startTime: string, endTime?: string | null): string[] {
-  const normStart = startTime === "12:00" ? "13:00" : (startTime || "10:00")
+  const rawStart = startTime === "12:00" ? "13:00" : (startTime || "10:00")
+  const normStart = ALL_SLOTS.includes(rawStart) ? rawStart : "10:00"
   const isMorning = MORNING_SLOTS.includes(normStart)
   const allowedSlots = isMorning ? MORNING_SLOTS : AFTERNOON_SLOTS
 
@@ -122,6 +126,37 @@ function getTaskOccupiedSlots(startTime: string, endTime?: string | null): strin
   }
 
   return allowedSlots.slice(startIdx, endIdx + 1)
+}
+
+function getDateRangeStrings(startDate: string, endDate: string): string[] {
+  const dates: string[] = []
+  if (!startDate) return dates
+  const effectiveEnd = endDate && endDate >= startDate ? endDate : startDate
+  const [sy, sm, sd] = startDate.split("-").map(Number)
+  const [ey, em, ed] = effectiveEnd.split("-").map(Number)
+  const startUtc = Date.UTC(sy, sm - 1, sd)
+  const endUtc = Date.UTC(ey, em - 1, ed)
+  const totalDays = Math.min(60, Math.round((endUtc - startUtc) / (1000 * 60 * 60 * 24)))
+  for (let i = 0; i <= totalDays; i++) {
+    const dt = new Date(startUtc + i * 24 * 60 * 60 * 1000)
+    const y = dt.getUTCFullYear()
+    const m = String(dt.getUTCMonth() + 1).padStart(2, "0")
+    const d = String(dt.getUTCDate()).padStart(2, "0")
+    dates.push(`${y}-${m}-${d}`)
+  }
+  return dates
+}
+
+interface PlacedMultiDayItem {
+  task: Task
+  session: "morning" | "afternoon"
+  startCol: number
+  endCol: number
+  colSpan: number
+  startRowIdx: number
+  rowSpan: number
+  startTime: string
+  endTime: string
 }
 
 function hexToHsl(hex: string): { h: number; s: number; l: number } {
@@ -302,17 +337,20 @@ function getWeekDays(startDate: Date) {
 }
 
 function getDaysDifference(startDate: string, endDate: string) {
-  const start = new Date(startDate)
-  const end = new Date(endDate)
-  const diffTime = Math.abs(end.getTime() - start.getTime())
-  const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24))
-  return diffDays
+  const [sy, sm, sd] = startDate.split("-").map(Number)
+  const [ey, em, ed] = endDate.split("-").map(Number)
+  const startUtc = Date.UTC(sy, sm - 1, sd)
+  const endUtc = Date.UTC(ey, em - 1, ed)
+  return Math.max(0, Math.round((endUtc - startUtc) / (1000 * 60 * 60 * 24)))
 }
 
 function addDays(date: string, days: number) {
-  const result = new Date(date)
-  result.setDate(result.getDate() + days)
-  return result.toISOString().split("T")[0]
+  const [y, m, d] = date.split("-").map(Number)
+  const dt = new Date(Date.UTC(y, m - 1, d + days))
+  const ny = dt.getUTCFullYear()
+  const nm = String(dt.getUTCMonth() + 1).padStart(2, "0")
+  const nd = String(dt.getUTCDate()).padStart(2, "0")
+  return `${ny}-${nm}-${nd}`
 }
 
 export default function NewCalendarPage() {
@@ -686,12 +724,14 @@ export default function NewCalendarPage() {
 
   // Drag-to-resize duration state
   const isResizingRef = useRef(false)
+  const lastAutoSyncedSigRef = useRef<string>("")
   const [resizingTask, setResizingTask] = useState<{
     taskId: string
     startY: number
     initialEndSlot: string
     currentEndSlot: string
     allowedSlots: string[]
+    maxEndIdx: number
   } | null>(null)
 
   const [newTask, setNewTask] = useState<Omit<Task, "id" | "created_at" | "updated_at">>({
@@ -829,6 +869,7 @@ export default function NewCalendarPage() {
             end_time: task.end_time || localEnd || undefined,
           }
         })
+        lastAutoSyncedSigRef.current = ""
         setTasks(hydrated)
       }
     } catch (err) {
@@ -883,35 +924,278 @@ export default function NewCalendarPage() {
 
   // Helper to resolve effective start time (Task prop -> localStorage -> fallback)
   const getEffectiveTaskStartTime = (t: Task): string => {
-    if (t.start_time) return t.start_time === "12:00" ? "13:00" : t.start_time
+    const normalizeSlot = (val: string): string => {
+      const s = val === "12:00" ? "13:00" : val
+      return ALL_SLOTS.includes(s) ? s : "10:00"
+    }
+    if (t.start_time) return normalizeSlot(t.start_time)
     if (typeof window !== "undefined") {
       const saved = localStorage.getItem(`uno_task_starttime_${t.id}`)
-      if (saved) return saved === "12:00" ? "13:00" : saved
+      if (saved) return normalizeSlot(saved)
     }
     if (t.start_date === "2026-09-22" && t.title.toLowerCase().includes("chelsea content")) {
       return "13:00"
+    }
+    if (t.start_date !== t.end_date) {
+      return "09:00"
     }
     return "10:00"
   }
 
   // Helper to resolve effective end time (active resizing -> Task prop -> localStorage -> fallback)
   const getEffectiveTaskEndTime = (t: Task): string => {
-    if (resizingTask && resizingTask.taskId === t.id) {
-      return resizingTask.currentEndSlot
+    const start = getEffectiveTaskStartTime(t)
+    const isMorning = MORNING_SLOTS.includes(start)
+    const allowedSlots = isMorning ? MORNING_SLOTS : AFTERNOON_SLOTS
+    const startIdx = allowedSlots.indexOf(start)
+
+    const clampEnd = (val?: string | null): string | null => {
+      if (!val) return null
+      const norm = val === "12:00" ? "13:00" : val
+      const endIdx = allowedSlots.indexOf(norm)
+      if (endIdx !== -1 && endIdx >= startIdx) return norm
+      return null
     }
-    if (t.end_time) return t.end_time === "12:00" ? "13:00" : t.end_time
+
+    if (resizingTask && resizingTask.taskId === t.id) {
+      return clampEnd(resizingTask.currentEndSlot) || start
+    }
+    const fromProp = clampEnd(t.end_time)
+    if (fromProp) return fromProp
     if (typeof window !== "undefined") {
-      const saved = localStorage.getItem(`uno_task_endtime_${t.id}`)
-      if (saved) return saved === "12:00" ? "13:00" : saved
+      const fromStorage = clampEnd(localStorage.getItem(`uno_task_endtime_${t.id}`))
+      if (fromStorage) return fromStorage
     }
     if (t.start_date === "2026-09-22" && t.title.toLowerCase().includes("chelsea content")) {
       return "14:00"
     }
-    return getEffectiveTaskStartTime(t)
+    return start
   }
 
-  // Separate multi-day tasks (2-3+ days) vs single-day tasks
-  const { multiDayTracks, singleDaySlotMap, masterSpanMap, slaveSlotSet } = useMemo(() => {
+  // Check if a date+time footprint overlaps ANY existing multi-day task (existing multiday cannot be displaced)
+  const hasMultiDayCollision = (
+    taskList: Task[],
+    startDate: string,
+    endDate: string,
+    startTime: string,
+    endTime: string,
+    excludeTaskId?: string
+  ): Task | null => {
+    const targetSlots = getTaskOccupiedSlots(startTime, endTime)
+    for (const other of taskList) {
+      if (excludeTaskId && other.id === excludeTaskId) continue
+      if (other.start_date === other.end_date) continue
+      if (startDate <= other.end_date && endDate >= other.start_date) {
+        const otherStart = getEffectiveTaskStartTime(other)
+        const otherEnd = getEffectiveTaskEndTime(other)
+        const otherSlots = getTaskOccupiedSlots(otherStart, otherEnd)
+        if (targetSlots.some((s) => otherSlots.includes(s))) {
+          return other
+        }
+      }
+    }
+    return null
+  }
+
+  // Find the nearest time slot where a multi-day task does not overlap any existing multi-day task
+  const findFreeMultiDaySlot = (
+    taskList: Task[],
+    startDate: string,
+    endDate: string,
+    preferredStart: string,
+    desiredSpan: number,
+    excludeTaskId?: string
+  ): { start_time: string; end_time: string } | null => {
+    const origIdx = Math.max(0, ALL_SLOTS.indexOf(preferredStart))
+    const candidateIndices: number[] = []
+    for (let i = origIdx; i < ALL_SLOTS.length; i++) candidateIndices.push(i)
+    for (let i = origIdx - 1; i >= 0; i--) candidateIndices.push(i)
+
+    const spansToTry = desiredSpan > 1 ? [desiredSpan, 1] : [1]
+    for (const spanTry of spansToTry) {
+      for (const idx of candidateIndices) {
+        const candStart = ALL_SLOTS[idx]
+        const sessionSlots = MORNING_SLOTS.includes(candStart) ? MORNING_SLOTS : AFTERNOON_SLOTS
+        const sessionIdx = sessionSlots.indexOf(candStart)
+        if (sessionIdx === -1 || sessionIdx + spanTry > sessionSlots.length) continue
+        const candEnd = sessionSlots[sessionIdx + spanTry - 1]
+        if (!hasMultiDayCollision(taskList, startDate, endDate, candStart, candEnd, excludeTaskId)) {
+          return { start_time: candStart, end_time: candEnd }
+        }
+      }
+    }
+    return null
+  }
+
+  // Shared slot finder when a single-day card must shift out of a multi-day card's slot
+  const findShiftedSlotForSingleDay = (
+    dateStr: string,
+    origStart: string,
+    desiredSpan: number,
+    multiOccupiedSet: Set<string>,
+    usedBySingleSet: Set<string>,
+    singleSlaveSet: Set<string>
+  ): { start_time: string; end_time: string; occupied: string[] } | null => {
+    const origIdx = Math.max(0, ALL_SLOTS.indexOf(origStart))
+    const belowIndices: number[] = []
+    for (let i = origIdx + 1; i < ALL_SLOTS.length; i++) belowIndices.push(i)
+    const aboveIndices: number[] = []
+    for (let i = origIdx - 1; i >= 0; i--) aboveIndices.push(i)
+
+    const tryEmptyBlock = (indices: number[], span: number) => {
+      for (const idx of indices) {
+        const candStart = ALL_SLOTS[idx]
+        const sessionSlots = MORNING_SLOTS.includes(candStart) ? MORNING_SLOTS : AFTERNOON_SLOTS
+        const sessionIdx = sessionSlots.indexOf(candStart)
+        if (sessionIdx === -1 || sessionIdx + span > sessionSlots.length) continue
+        const block = sessionSlots.slice(sessionIdx, sessionIdx + span)
+        const allFree = block.every((s) => {
+          const k = `${dateStr}_${s}`
+          return !multiOccupiedSet.has(k) && !usedBySingleSet.has(k) && !singleSlaveSet.has(k)
+        })
+        if (allFree) {
+          return { start_time: block[0], end_time: block[block.length - 1], occupied: block }
+        }
+      }
+      return null
+    }
+
+    // Priority 1: Empty non-multiday slot(s) below (preserve duration first, then 1-slot)
+    if (desiredSpan > 1) {
+      const belowMulti = tryEmptyBlock(belowIndices, desiredSpan)
+      if (belowMulti) return belowMulti
+    }
+    const belowSingle = tryEmptyBlock(belowIndices, 1)
+    if (belowSingle) return belowSingle
+
+    // Priority 2: Empty non-multiday slot(s) above (nearest upward)
+    if (desiredSpan > 1) {
+      const aboveMulti = tryEmptyBlock(aboveIndices, desiredSpan)
+      if (aboveMulti) return aboveMulti
+    }
+    const aboveSingle = tryEmptyBlock(aboveIndices, 1)
+    if (aboveSingle) return aboveSingle
+
+    // Priority 3: All non-multiday slots on this day already have cards -> stack in nearest non-multiday, non-slave slot
+    const orderedAll = [...belowIndices, ...aboveIndices]
+    for (const idx of orderedAll) {
+      const s = ALL_SLOTS[idx]
+      const k = `${dateStr}_${s}`
+      if (!multiOccupiedSet.has(k) && !singleSlaveSet.has(k)) {
+        return { start_time: s, end_time: s, occupied: [s] }
+      }
+    }
+    for (const idx of orderedAll) {
+      const s = ALL_SLOTS[idx]
+      const k = `${dateStr}_${s}`
+      if (!multiOccupiedSet.has(k)) {
+        return { start_time: s, end_time: s, occupied: [s] }
+      }
+    }
+    return null
+  }
+
+  // Compute all single-day card shifts required across a set of dates given a tasks list
+  const computeSingleDayShiftsForDates = (
+    taskList: Task[],
+    targetDates: string[]
+  ): Array<{ id: string; start_time: string; end_time: string }> => {
+    const multiOccupiedSet = new Set<string>()
+    taskList.forEach((t) => {
+      if (t.start_date === t.end_date) return
+      const occupied = getTaskOccupiedSlots(getEffectiveTaskStartTime(t), getEffectiveTaskEndTime(t))
+      const dates = getDateRangeStrings(t.start_date, t.end_date)
+      dates.forEach((d) => {
+        occupied.forEach((s) => multiOccupiedSet.add(`${d}_${s}`))
+      })
+    })
+
+    const shifts: Array<{ id: string; start_time: string; end_time: string }> = []
+    const uniqueDates = Array.from(new Set(targetDates))
+
+    uniqueDates.forEach((dateStr) => {
+      const daySingles = taskList.filter((t) => t.start_date === dateStr && t.end_date === dateStr)
+      if (daySingles.length === 0) return
+
+      const usedBySingle = new Set<string>()
+      const singleSlaves = new Set<string>()
+      const colliding: Array<{ task: Task; origStart: string; desiredSpan: number }> = []
+
+      daySingles.forEach((t) => {
+        const effStart = getEffectiveTaskStartTime(t)
+        const effEnd = getEffectiveTaskEndTime(t)
+        const occupied = getTaskOccupiedSlots(effStart, effEnd)
+        const hitsMulti = occupied.some((s) => multiOccupiedSet.has(`${dateStr}_${s}`))
+        if (hitsMulti) {
+          colliding.push({ task: t, origStart: effStart, desiredSpan: occupied.length })
+        } else {
+          occupied.forEach((s, idx) => {
+            usedBySingle.add(`${dateStr}_${s}`)
+            if (idx > 0) singleSlaves.add(`${dateStr}_${s}`)
+          })
+        }
+      })
+
+      colliding.sort((a, b) => {
+        const aSkip = isTaskSkipped(a.task) ? 1 : 0
+        const bSkip = isTaskSkipped(b.task) ? 1 : 0
+        if (aSkip !== bSkip) return aSkip - bSkip
+        return ALL_SLOTS.indexOf(a.origStart) - ALL_SLOTS.indexOf(b.origStart)
+      })
+
+      colliding.forEach(({ task: t, origStart, desiredSpan }) => {
+        const found = findShiftedSlotForSingleDay(
+          dateStr,
+          origStart,
+          desiredSpan,
+          multiOccupiedSet,
+          usedBySingle,
+          singleSlaves
+        )
+        if (found) {
+          found.occupied.forEach((s, idx) => {
+            usedBySingle.add(`${dateStr}_${s}`)
+            if (idx > 0) singleSlaves.add(`${dateStr}_${s}`)
+          })
+          shifts.push({ id: t.id, start_time: found.start_time, end_time: found.end_time })
+        }
+      })
+    })
+
+    return shifts
+  }
+
+  // Persist shifted task times to localStorage & Supabase so DB always matches UI
+  const persistTaskTimeShifts = async (
+    shifts: Array<{ id: string; start_time: string; end_time: string }>
+  ) => {
+    if (shifts.length === 0) return
+    if (typeof window !== "undefined") {
+      shifts.forEach((s) => {
+        localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
+        localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
+      })
+    }
+    try {
+      await fetch("/api/tasks/sync-times", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ updates: shifts }),
+      })
+    } catch (err) {
+      console.error("Failed to sync shifted task times to DB:", err)
+    }
+  }
+
+  // Unified layout engine: multi-day tasks at ANY slot (09:00-17:00) + single-day tasks shifting around them
+  const {
+    placedMultiDay,
+    multiDayOccupiedSet,
+    singleDaySlotMap,
+    masterSpanMap,
+    slaveSlotSet,
+    autoSyncUpdates,
+  } = useMemo(() => {
     const multiDayList: Task[] = []
     const singleDayList: Task[] = []
 
@@ -923,8 +1207,20 @@ export default function NewCalendarPage() {
       }
     })
 
-    // 1. Process Multi-day Tasks -> place at 09:00 AM with exact column spans
-    const mappedMulti = multiDayList.map((task) => {
+    // 1. Place Multi-day Tasks at their actual time slot (09:00-11:00 or 13:00-17:00)
+    // Older/existing multi-day tasks keep priority so existing multidays are never displaced
+    const sortedMulti = [...multiDayList].sort((a, b) => {
+      const aTime = a.created_at || ""
+      const bTime = b.created_at || ""
+      if (aTime !== bTime) return aTime.localeCompare(bTime)
+      return a.id.localeCompare(b.id)
+    })
+
+    const placedMulti: PlacedMultiDayItem[] = []
+    const multiOccupied = new Set<string>()
+    const syncUpdates: Array<{ id: string; start_time: string; end_time: string }> = []
+
+    sortedMulti.forEach((task) => {
       let startCol = 0
       let endCol = 6
 
@@ -938,66 +1234,84 @@ export default function NewCalendarPage() {
 
       startCol = Math.max(0, Math.min(6, startCol))
       endCol = Math.max(startCol, Math.min(6, endCol))
-      const span = endCol - startCol + 1
+      const colSpan = endCol - startCol + 1
 
-      return { task, startCol, endCol, span }
-    })
+      const desiredStart = getEffectiveTaskStartTime(task)
+      const desiredEnd = getEffectiveTaskEndTime(task)
+      const desiredOccupied = getTaskOccupiedSlots(desiredStart, desiredEnd)
 
-    // Auto sort: non-skipped first, skipped placed at lowest available position
-    const activeMulti = mappedMulti
-      .filter((item) => !isTaskSkipped(item.task))
-      .sort((a, b) => a.startCol - b.startCol || b.span - a.span)
+      const checkColsSlotsFree = (slots: string[]) => {
+        for (let c = startCol; c <= endCol; c++) {
+          const dStr = formatDate(weekDays[c])
+          for (const s of slots) {
+            if (multiOccupied.has(`${dStr}_${s}`)) return false
+          }
+        }
+        return true
+      }
 
-    const skippedMulti = mappedMulti
-      .filter((item) => isTaskSkipped(item.task))
-      .sort((a, b) => a.startCol - b.startCol || b.span - a.span)
+      let finalSlots = desiredOccupied
+      let wasShifted = false
 
-    const tracks: Array<Array<{ task: Task; startCol: number; endCol: number; span: number }>> = []
+      if (!checkColsSlotsFree(desiredOccupied)) {
+        // DB already had 2 overlapping multi-days on the same slot -> move the newer one to nearest free slot
+        const origIdx = Math.max(0, ALL_SLOTS.indexOf(desiredStart))
+        const candidateIndices: number[] = []
+        for (let i = origIdx + 1; i < ALL_SLOTS.length; i++) candidateIndices.push(i)
+        for (let i = origIdx - 1; i >= 0; i--) candidateIndices.push(i)
 
-    // Place active multi-day tasks into upper tracks
-    activeMulti.forEach((item) => {
-      let placedTrack = -1
-      for (let tr = 0; tr < tracks.length; tr++) {
-        const collides = tracks[tr].some(
-          (existing) => !(item.endCol < existing.startCol || item.startCol > existing.endCol)
-        )
-        if (!collides) {
-          placedTrack = tr
-          break
+        const spansToTry = desiredOccupied.length > 1 ? [desiredOccupied.length, 1] : [1]
+        let foundSlots: string[] | null = null
+        outer: for (const spanTry of spansToTry) {
+          for (const idx of candidateIndices) {
+            const candStart = ALL_SLOTS[idx]
+            const sessSlots = MORNING_SLOTS.includes(candStart) ? MORNING_SLOTS : AFTERNOON_SLOTS
+            const sessIdx = sessSlots.indexOf(candStart)
+            if (sessIdx === -1 || sessIdx + spanTry > sessSlots.length) continue
+            const block = sessSlots.slice(sessIdx, sessIdx + spanTry)
+            if (checkColsSlotsFree(block)) {
+              foundSlots = block
+              break outer
+            }
+          }
+        }
+
+        if (foundSlots) {
+          finalSlots = foundSlots
+          wasShifted = true
         }
       }
-      if (placedTrack === -1) {
-        placedTrack = tracks.length
-        tracks.push([])
+
+      const startTime = finalSlots[0]
+      const endTime = finalSlots[finalSlots.length - 1]
+      const session: "morning" | "afternoon" = MORNING_SLOTS.includes(startTime) ? "morning" : "afternoon"
+      const sessionSlots = session === "morning" ? MORNING_SLOTS : AFTERNOON_SLOTS
+      const startRowIdx = Math.max(0, sessionSlots.indexOf(startTime))
+      const rowSpan = Math.min(finalSlots.length, sessionSlots.length - startRowIdx)
+
+      for (let c = startCol; c <= endCol; c++) {
+        const dStr = formatDate(weekDays[c])
+        finalSlots.forEach((s) => multiOccupied.add(`${dStr}_${s}`))
       }
-      tracks[placedTrack].push(item)
+
+      placedMulti.push({
+        task,
+        session,
+        startCol,
+        endCol,
+        colSpan,
+        startRowIdx,
+        rowSpan,
+        startTime,
+        endTime,
+      })
+
+      if (wasShifted) {
+        syncUpdates.push({ id: task.id, start_time: startTime, end_time: endTime })
+      }
     })
 
-    // Opsi 2: Place skipped multi-day tasks into lowest existing track that has room without collision
-    skippedMulti.forEach((item) => {
-      let placedTrack = -1
-      for (let tr = tracks.length - 1; tr >= 0; tr--) {
-        const collides = tracks[tr].some(
-          (existing) => !(item.endCol < existing.startCol || item.startCol > existing.endCol)
-        )
-        if (!collides) {
-          placedTrack = tr
-          break
-        }
-      }
-      if (placedTrack === -1) {
-        placedTrack = tracks.length
-        tracks.push([])
-      }
-      tracks[placedTrack].push(item)
-    })
-
-    // Ensure items within each track are sorted by start column
-    tracks.forEach((track) => {
-      track.sort((a, b) => a.startCol - b.startCol)
-    })
-
-    // 2. Process Single-day Tasks -> distribute across remaining slots (10:00 - 17:00)
+    // 2. Process Single-day Tasks across all slots (09:00-11:00 & 13:00-17:00), shifting away from multi-day cards
     const slotMap: Record<string, Task[]> = {}
     const singleByDate: Record<string, Task[]> = {}
     const masterSpans: Record<string, number> = {}
@@ -1012,104 +1326,151 @@ export default function NewCalendarPage() {
     })
 
     Object.entries(singleByDate).forEach(([dateStr, dayTasks]) => {
-      const activeTasks = dayTasks.filter((t) => !isTaskSkipped(t))
-      const skippedTasks = dayTasks.filter((t) => isTaskSkipped(t))
+      const usedBySingle = new Set<string>()
+      const daySlaves = new Set<string>()
+      const collidingTimed: Array<{ task: Task; origStart: string; desiredSpan: number }> = []
+      const untimedActive: Task[] = []
+      const untimedSkipped: Task[] = []
 
-      const remainingActive: Task[] = []
-
-      // Place active tasks: if start_time is set in DB/storage or title match, place directly!
-      activeTasks.forEach((t) => {
-        let placed = false
+      const resolveExplicitSlot = (t: Task): { start: string; end: string; explicit: boolean } => {
         const hasStartTime = Boolean(
           t.start_time ||
           (typeof window !== "undefined" && localStorage.getItem(`uno_task_starttime_${t.id}`))
         )
         if (hasStartTime || (t.start_date === "2026-09-22" && t.title.toLowerCase().includes("chelsea content"))) {
-          const effectiveStart = getTaskStartTime(t)
-          const effectiveEnd = getTaskEndTime(t)
-          const occupied = getTaskOccupiedSlots(effectiveStart, effectiveEnd)
-          const masterSlot = occupied[0]
-          const key = `${dateStr}_${masterSlot}`
-          if (!slotMap[key]) slotMap[key] = []
-          slotMap[key].push(t)
-          masterSpans[t.id] = occupied.length
-          for (let i = 1; i < occupied.length; i++) {
-            slaves.add(`${dateStr}_${occupied[i]}`)
-          }
-          placed = true
-        } else {
+          return { start: getTaskStartTime(t), end: getTaskEndTime(t), explicit: true }
+        }
+        if (!isTaskSkipped(t)) {
           for (const slotItem of REMAINING_TIME_SLOTS) {
             const regexDot = new RegExp(`^${slotItem.slot.replace(":", "\\.")}`, "i")
             const regexColon = new RegExp(`^${slotItem.slot}`, "i")
             if (regexDot.test(t.title) || regexColon.test(t.title)) {
-              const effectiveEnd = getTaskEndTime(t)
-              const occupied = getTaskOccupiedSlots(slotItem.slot, effectiveEnd)
-              const masterSlot = occupied[0]
-              const key = `${dateStr}_${masterSlot}`
-              if (!slotMap[key]) slotMap[key] = []
-              slotMap[key].push(t)
-              masterSpans[t.id] = occupied.length
-              for (let i = 1; i < occupied.length; i++) {
-                slaves.add(`${dateStr}_${occupied[i]}`)
-              }
-              placed = true
-              break
+              const effEnd = getTaskEndTime(t)
+              const occ = getTaskOccupiedSlots(slotItem.slot, effEnd)
+              return { start: occ[0], end: occ[occ.length - 1], explicit: true }
             }
           }
         }
-        if (!placed) remainingActive.push(t)
-      })
+        return { start: "10:00", end: "10:00", explicit: false }
+      }
 
-      // Distribute remaining active tasks across non-slave slots
-      let sIdx = 0
-      remainingActive.forEach((t) => {
-        let attempts = 0
-        while (attempts < REMAINING_TIME_SLOTS.length) {
-          const candidateSlot = REMAINING_TIME_SLOTS[sIdx % REMAINING_TIME_SLOTS.length].slot
-          sIdx++
-          attempts++
-          if (!slaves.has(`${dateStr}_${candidateSlot}`)) {
-            const key = `${dateStr}_${candidateSlot}`
-            if (!slotMap[key]) slotMap[key] = []
-            slotMap[key].push(t)
-            masterSpans[t.id] = 1
-            break
-          }
+      // Pass 1: Place all non-colliding timed single-day tasks first
+      dayTasks.forEach((t) => {
+        const resolved = resolveExplicitSlot(t)
+        if (!resolved.explicit) {
+          if (isTaskSkipped(t)) untimedSkipped.push(t)
+          else untimedActive.push(t)
+          return
         }
-      })
 
-      // For skipped tasks: if start_time is set in DB or storage, place directly; otherwise distribute to bottom slots
-      const remainingSkipped: Task[] = []
-      skippedTasks.forEach((t) => {
-        const hasStartTime = Boolean(
-          t.start_time ||
-          (typeof window !== "undefined" && localStorage.getItem(`uno_task_starttime_${t.id}`))
-        )
-        if (hasStartTime) {
-          const effectiveStart = getTaskStartTime(t)
-          const effectiveEnd = getTaskEndTime(t)
-          const occupied = getTaskOccupiedSlots(effectiveStart, effectiveEnd)
+        const occupied = getTaskOccupiedSlots(resolved.start, resolved.end)
+        const hitsMulti = occupied.some((s) => multiOccupied.has(`${dateStr}_${s}`))
+        const hitsSlave = daySlaves.has(`${dateStr}_${occupied[0]}`)
+
+        if (hitsMulti || hitsSlave) {
+          collidingTimed.push({ task: t, origStart: occupied[0], desiredSpan: occupied.length })
+        } else {
           const masterSlot = occupied[0]
           const key = `${dateStr}_${masterSlot}`
           if (!slotMap[key]) slotMap[key] = []
           slotMap[key].push(t)
           masterSpans[t.id] = occupied.length
-          for (let i = 1; i < occupied.length; i++) {
-            slaves.add(`${dateStr}_${occupied[i]}`)
-          }
-        } else {
-          remainingSkipped.push(t)
+          occupied.forEach((s, idx) => {
+            usedBySingle.add(`${dateStr}_${s}`)
+            if (idx > 0) {
+              daySlaves.add(`${dateStr}_${s}`)
+              slaves.add(`${dateStr}_${s}`)
+            }
+          })
         }
       })
 
-      const lastSlotIndex = REMAINING_TIME_SLOTS.length - 1
-      remainingSkipped.forEach((t, i) => {
-        const targetSlotIndex = Math.max(0, lastSlotIndex - (i % REMAINING_TIME_SLOTS.length))
-        const targetSlot = REMAINING_TIME_SLOTS[targetSlotIndex].slot
-        const key = `${dateStr}_${targetSlot}`
+      // Pass 2: Shift every colliding timed single-day task cleanly & queue DB sync
+      collidingTimed.sort((a, b) => {
+        const aSkip = isTaskSkipped(a.task) ? 1 : 0
+        const bSkip = isTaskSkipped(b.task) ? 1 : 0
+        if (aSkip !== bSkip) return aSkip - bSkip
+        return ALL_SLOTS.indexOf(a.origStart) - ALL_SLOTS.indexOf(b.origStart)
+      })
+
+      collidingTimed.forEach(({ task: t, origStart, desiredSpan }) => {
+        const found = findShiftedSlotForSingleDay(
+          dateStr,
+          origStart,
+          desiredSpan,
+          multiOccupied,
+          usedBySingle,
+          daySlaves
+        )
+        const targetStart = found ? found.start_time : origStart
+        const targetEnd = found ? found.end_time : origStart
+        const occupied = found ? found.occupied : [origStart]
+
+        const key = `${dateStr}_${targetStart}`
         if (!slotMap[key]) slotMap[key] = []
         slotMap[key].push(t)
-        masterSpans[t.id] = 1
+        masterSpans[t.id] = occupied.length
+        occupied.forEach((s, idx) => {
+          usedBySingle.add(`${dateStr}_${s}`)
+          if (idx > 0) {
+            daySlaves.add(`${dateStr}_${s}`)
+            slaves.add(`${dateStr}_${s}`)
+          }
+        })
+
+        if (found && (targetStart !== t.start_time || targetEnd !== getEffectiveTaskEndTime(t))) {
+          syncUpdates.push({ id: t.id, start_time: targetStart, end_time: targetEnd })
+        }
+      })
+
+      // Pass 3: Distribute remaining untimed active tasks across available non-multiday, non-slave slots
+      let sIdx = 0
+      untimedActive.forEach((t) => {
+        let placed = false
+        for (let attempts = 0; attempts < REMAINING_TIME_SLOTS.length; attempts++) {
+          const candidateSlot = REMAINING_TIME_SLOTS[(sIdx + attempts) % REMAINING_TIME_SLOTS.length].slot
+          const k = `${dateStr}_${candidateSlot}`
+          if (!multiOccupied.has(k) && !daySlaves.has(k) && !usedBySingle.has(k)) {
+            if (!slotMap[k]) slotMap[k] = []
+            slotMap[k].push(t)
+            masterSpans[t.id] = 1
+            usedBySingle.add(k)
+            sIdx = (sIdx + attempts + 1) % REMAINING_TIME_SLOTS.length
+            placed = true
+            break
+          }
+        }
+        if (!placed) {
+          for (let attempts = 0; attempts < REMAINING_TIME_SLOTS.length; attempts++) {
+            const candidateSlot = REMAINING_TIME_SLOTS[(sIdx + attempts) % REMAINING_TIME_SLOTS.length].slot
+            const k = `${dateStr}_${candidateSlot}`
+            if (!multiOccupied.has(k) && !daySlaves.has(k)) {
+              if (!slotMap[k]) slotMap[k] = []
+              slotMap[k].push(t)
+              masterSpans[t.id] = 1
+              usedBySingle.add(k)
+              sIdx = (sIdx + attempts + 1) % REMAINING_TIME_SLOTS.length
+              break
+            }
+          }
+        }
+      })
+
+      // Pass 4: Distribute remaining untimed skipped tasks from bottom up (avoiding multi-day slots)
+      const lastSlotIndex = REMAINING_TIME_SLOTS.length - 1
+      untimedSkipped.forEach((t, i) => {
+        for (let step = 0; step < REMAINING_TIME_SLOTS.length; step++) {
+          const targetSlotIndex = Math.max(0, lastSlotIndex - ((i + step) % REMAINING_TIME_SLOTS.length))
+          const candidateSlot = REMAINING_TIME_SLOTS[targetSlotIndex].slot
+          const k = `${dateStr}_${candidateSlot}`
+          if (!multiOccupied.has(k) && !daySlaves.has(k)) {
+            if (!slotMap[k]) slotMap[k] = []
+            slotMap[k].push(t)
+            masterSpans[t.id] = 1
+            usedBySingle.add(k)
+            break
+          }
+        }
       })
     })
 
@@ -1122,8 +1483,36 @@ export default function NewCalendarPage() {
       })
     })
 
-    return { multiDayTracks: tracks, singleDaySlotMap: slotMap, masterSpanMap: masterSpans, slaveSlotSet: slaves }
+    return {
+      placedMultiDay: placedMulti,
+      multiDayOccupiedSet: multiOccupied,
+      singleDaySlotMap: slotMap,
+      masterSpanMap: masterSpans,
+      slaveSlotSet: slaves,
+      autoSyncUpdates: syncUpdates,
+    }
   }, [weekTasks, weekDays, weekStartStr, weekEndStr, resizingTask])
+
+  // Auto-sync shifted cards to DB on load / after any layout collision so DB always matches UI
+  useEffect(() => {
+    if (loading || resizingTask || searchQuery.trim() !== "" || autoSyncUpdates.length === 0) return
+
+    const sig = autoSyncUpdates
+      .map((u) => `${u.id}:${u.start_time}:${u.end_time}`)
+      .sort()
+      .join("|")
+    if (lastAutoSyncedSigRef.current === sig) return
+    lastAutoSyncedSigRef.current = sig
+
+    const updateMap = new Map(autoSyncUpdates.map((u) => [u.id, u]))
+    setTasks((prev) =>
+      prev.map((t) => {
+        const u = updateMap.get(t.id)
+        return u ? { ...t, start_time: u.start_time, end_time: u.end_time } : t
+      })
+    )
+    persistTaskTimeShifts(autoSyncUpdates)
+  }, [autoSyncUpdates, loading, resizingTask, searchQuery])
 
   // Navigation handlers
   const handlePrevWeek = () => {
@@ -1142,28 +1531,14 @@ export default function NewCalendarPage() {
     setCurrentWeekDate(new Date())
   }
 
-  // Drag and drop drop handler
-  const handleDropTask = async (targetDateStr: string, targetTimeSlot: string) => {
-    if (!draggedTask) return
-    const task = draggedTask
-    setDraggedTask(null)
-    setDropTarget(null)
-
-    // Calculate duration in case it's a multi-day task
+  // Compute drop target placement & check collision against existing multi-day tasks
+  const getDropPlacement = (task: Task, targetDateStr: string, targetTimeSlot: string) => {
     const isMultiDay = task.start_date !== task.end_date
-    let newStartDate = targetDateStr
-    let newEndDate = targetDateStr
+    const newStartDate = targetDateStr
+    const newEndDate = isMultiDay
+      ? addDays(targetDateStr, getDaysDifference(task.start_date, task.end_date))
+      : targetDateStr
 
-    if (isMultiDay) {
-      const origStart = new Date(task.start_date).getTime()
-      const origEnd = new Date(task.end_date).getTime()
-      const dayDiff = Math.max(0, Math.round((origEnd - origStart) / (1000 * 60 * 60 * 24)))
-      const endD = new Date(targetDateStr)
-      endD.setDate(endD.getDate() + dayDiff)
-      newEndDate = formatDate(endD)
-    }
-
-    // Determine new end time based on original duration
     const origStart = getEffectiveTaskStartTime(task)
     const origEnd = getEffectiveTaskEndTime(task)
     const origSlots = getTaskOccupiedSlots(origStart, origEnd)
@@ -1171,39 +1546,122 @@ export default function NewCalendarPage() {
 
     let newEndTime = targetTimeSlot
     if (slotSpan > 1) {
-      const isMorning = MORNING_SLOTS.includes(targetTimeSlot)
-      const allowedSlots = isMorning ? MORNING_SLOTS : AFTERNOON_SLOTS
+      const allowedSlots = MORNING_SLOTS.includes(targetTimeSlot) ? MORNING_SLOTS : AFTERNOON_SLOTS
       const startIndex = allowedSlots.indexOf(targetTimeSlot)
       if (startIndex !== -1) {
-        const endIndex = Math.min(allowedSlots.length - 1, startIndex + slotSpan - 1)
-        newEndTime = allowedSlots[endIndex]
+        const maxIndex = Math.min(allowedSlots.length - 1, startIndex + slotSpan - 1)
+        let validEndIndex = startIndex
+        for (let idx = startIndex + 1; idx <= maxIndex; idx++) {
+          if (hasMultiDayCollision(tasks, newStartDate, newEndDate, targetTimeSlot, allowedSlots[idx], task.id)) {
+            break
+          }
+          validEndIndex = idx
+        }
+        newEndTime = allowedSlots[validEndIndex]
       }
     }
 
-    // Update localStorage immediately so effective time helpers reflect new position
-    if (typeof window !== "undefined") {
-      localStorage.setItem(`uno_task_starttime_${task.id}`, targetTimeSlot)
-      localStorage.setItem(`uno_task_endtime_${task.id}`, newEndTime)
-    }
-
-    // Optimistic UI update
-    setTasks((prev) =>
-      prev.map((t) =>
-        t.id === task.id
-          ? {
-              ...t,
-              start_date: newStartDate,
-              end_date: newEndDate,
-              start_time: targetTimeSlot,
-              end_time: newEndTime,
-            }
-          : t
-      )
+    const collidingMulti = hasMultiDayCollision(
+      tasks,
+      newStartDate,
+      newEndDate,
+      targetTimeSlot,
+      newEndTime,
+      task.id
     )
 
-    // Persist to DB via PUT /api/tasks/[id]
+    return {
+      isMultiDay,
+      newStartDate,
+      newEndDate,
+      newStartTime: targetTimeSlot,
+      newEndTime,
+      origStart,
+      origEnd,
+      collidingMulti,
+    }
+  }
+
+  // Drag and drop drop handler
+  const handleDropTask = async (targetDateStr: string, targetTimeSlot: string) => {
+    if (!draggedTask) return
+    const task = draggedTask
+    setDraggedTask(null)
+    setDropTarget(null)
+
+    const {
+      isMultiDay,
+      newStartDate,
+      newEndDate,
+      newStartTime,
+      newEndTime,
+      origStart,
+      origEnd,
+      collidingMulti,
+    } = getDropPlacement(task, targetDateStr, targetTimeSlot)
+
+    // Existing multi-day card cannot be displaced or overlapped
+    if (collidingMulti) {
+      showNotification(
+        isMultiDay
+          ? `Slot ini bentrok dengan card multi-day "${collidingMulti.title}". Card multi-day yang sudah ada tidak bisa digeser.`
+          : `Slot ini sedang ditempati card multi-day "${collidingMulti.title}". Silakan pilih jam lain.`,
+        "Slot Tidak Tersedia",
+        "warning"
+      )
+      return
+    }
+
+    // No-op if dropped on exact same date & time
+    if (
+      newStartDate === task.start_date &&
+      newEndDate === task.end_date &&
+      newStartTime === origStart &&
+      newEndTime === origEnd
+    ) {
+      return
+    }
+
+    const updatedTask: Task = {
+      ...task,
+      start_date: newStartDate,
+      end_date: newEndDate,
+      start_time: newStartTime,
+      end_time: newEndTime,
+    }
+
+    const nextTasks = tasks.map((t) => (t.id === task.id ? updatedTask : t))
+
+    // If a multi-day task moved, shift any colliding single-day cards across all its days and sync them to DB
+    const shifts = isMultiDay
+      ? computeSingleDayShiftsForDates(nextTasks, getDateRangeStrings(newStartDate, newEndDate))
+      : []
+
+    const shiftMap = new Map(shifts.map((s) => [s.id, s]))
+
+    // Update localStorage immediately so effective time helpers reflect new positions
+    if (typeof window !== "undefined") {
+      localStorage.setItem(`uno_task_starttime_${task.id}`, newStartTime)
+      localStorage.setItem(`uno_task_endtime_${task.id}`, newEndTime)
+      shifts.forEach((s) => {
+        localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
+        localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
+      })
+    }
+
+    lastAutoSyncedSigRef.current = ""
+
+    // Optimistic UI update for moved task + all shifted cards atomically
+    setTasks(
+      nextTasks.map((t) => {
+        const s = shiftMap.get(t.id)
+        return s ? { ...t, start_time: s.start_time, end_time: s.end_time } : t
+      })
+    )
+
+    // Persist moved task + shifted cards to DB
     try {
-      const response = await fetch(`/api/tasks/${task.id}`, {
+      const saveMovedPromise = fetch(`/api/tasks/${task.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1214,10 +1672,16 @@ export default function NewCalendarPage() {
           status: task.status,
           priority: task.priority,
           recurring: task.recurring,
-          start_time: targetTimeSlot,
+          start_time: newStartTime,
           end_time: newEndTime,
         }),
       })
+
+      const [response] = await Promise.all([
+        saveMovedPromise,
+        shifts.length > 0 ? persistTaskTimeShifts(shifts) : Promise.resolve(),
+      ])
+
       if (!response.ok) {
         console.error("Failed to update task position on server")
       }
@@ -1230,17 +1694,16 @@ export default function NewCalendarPage() {
   const handleSyncCurrentWeekTimesToDb = async () => {
     try {
       setIsSyncingTimes(true)
-      const updates: Array<{ id: string; start_time: string; start_date?: string; end_date?: string }> = []
+      const updates: Array<{ id: string; start_time: string; end_time?: string; start_date?: string; end_date?: string }> = []
 
-      // Multi-day tasks at 09:00
-      multiDayTracks.forEach((track) => {
-        track.forEach((item) => {
-          updates.push({
-            id: item.task.id,
-            start_time: "09:00",
-            start_date: item.task.start_date,
-            end_date: item.task.end_date,
-          })
+      // Multi-day tasks at their actual placed time slots
+      placedMultiDay.forEach((item) => {
+        updates.push({
+          id: item.task.id,
+          start_time: item.startTime,
+          end_time: item.endTime,
+          start_date: item.task.start_date,
+          end_date: item.task.end_date,
         })
       })
 
@@ -1252,6 +1715,7 @@ export default function NewCalendarPage() {
           updates.push({
             id: t.id,
             start_time: slotTime,
+            end_time: getEffectiveTaskEndTime(t),
             start_date: t.start_date,
             end_date: t.end_date,
           })
@@ -1323,22 +1787,27 @@ export default function NewCalendarPage() {
     }
   }
 
-  // Resize duration handlers
+  // Resize duration handlers (works for both single-day and multi-day cards, blocked from crossing Lunch or existing multi-day cards)
   const handleResizeStart = (task: Task, e: React.MouseEvent) => {
     e.stopPropagation()
     e.preventDefault()
     isResizingRef.current = true
 
-    const startTime = task.start_time || "10:00"
-    const normStart = startTime === "12:00" ? "13:00" : startTime
+    const normStart = getEffectiveTaskStartTime(task)
     const isMorning = MORNING_SLOTS.includes(normStart)
     const allowedSlots = isMorning ? MORNING_SLOTS : AFTERNOON_SLOTS
-    const initialEndSlot =
-      (typeof window !== "undefined" && localStorage.getItem(`uno_task_endtime_${task.id}`)) ||
-      task.end_time ||
-      (task.start_date === "2026-09-22" && task.title.toLowerCase().includes("chelsea content")
-        ? "14:00"
-        : normStart)
+    const startIdx = Math.max(0, allowedSlots.indexOf(normStart))
+    const effEnd = getEffectiveTaskEndTime(task)
+    const initialEndSlot = allowedSlots.includes(effEnd) ? effEnd : normStart
+
+    // Clamp maxEndIdx so resize can never overlap another existing multi-day card
+    let maxEndIdx = allowedSlots.length - 1
+    for (let idx = startIdx + 1; idx < allowedSlots.length; idx++) {
+      if (hasMultiDayCollision(tasks, task.start_date, task.end_date, normStart, allowedSlots[idx], task.id)) {
+        maxEndIdx = idx - 1
+        break
+      }
+    }
 
     setResizingTask({
       taskId: task.id,
@@ -1346,6 +1815,7 @@ export default function NewCalendarPage() {
       initialEndSlot,
       currentEndSlot: initialEndSlot,
       allowedSlots,
+      maxEndIdx,
     })
   }
 
@@ -1353,17 +1823,17 @@ export default function NewCalendarPage() {
     if (!resizingTask) return
 
     const handleMouseMove = (e: MouseEvent) => {
-      const { taskId, startY, initialEndSlot, allowedSlots } = resizingTask
+      const { taskId, startY, initialEndSlot, allowedSlots, maxEndIdx } = resizingTask
       const task = tasks.find((t) => t.id === taskId)
-      const startTime = task?.start_time || "10:00"
-      const normStart = startTime === "12:00" ? "13:00" : startTime
+      if (!task) return
+      const normStart = getEffectiveTaskStartTime(task)
       const startIdx = allowedSlots.indexOf(normStart)
       const initEndIdx = allowedSlots.indexOf(initialEndSlot)
       if (startIdx === -1 || initEndIdx === -1) return
 
       const deltaY = e.clientY - startY
       const step = Math.round(deltaY / 60)
-      const newEndIdx = Math.max(startIdx, Math.min(allowedSlots.length - 1, initEndIdx + step))
+      const newEndIdx = Math.max(startIdx, Math.min(maxEndIdx, initEndIdx + step))
       const newEndSlot = allowedSlots[newEndIdx]
 
       if (newEndSlot !== resizingTask.currentEndSlot) {
@@ -1380,18 +1850,49 @@ export default function NewCalendarPage() {
       }, 200)
 
       if (currentEndSlot && currentEndSlot !== initialEndSlot) {
+        const resizedTask = tasks.find((t) => t.id === taskId)
+        const nextTasks = tasks.map((t) => (t.id === taskId ? { ...t, end_time: currentEndSlot } : t))
+
+        // If a multi-day card expanded vertically, shift any newly covered single-day cards and sync to DB
+        const shifts =
+          resizedTask && resizedTask.start_date !== resizedTask.end_date
+            ? computeSingleDayShiftsForDates(
+                nextTasks,
+                getDateRangeStrings(resizedTask.start_date, resizedTask.end_date)
+              )
+            : []
+
+        const shiftMap = new Map(shifts.map((s) => [s.id, s]))
+
         if (typeof window !== "undefined") {
           localStorage.setItem(`uno_task_endtime_${taskId}`, currentEndSlot)
-        }
-        setTasks((prev) =>
-          prev.map((t) => (t.id === taskId ? { ...t, end_time: currentEndSlot } : t))
-        )
-        try {
-          await fetch(`/api/tasks/${taskId}`, {
-            method: "PUT",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ end_time: currentEndSlot }),
+          shifts.forEach((s) => {
+            localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
+            localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
           })
+        }
+
+        lastAutoSyncedSigRef.current = ""
+        setTasks(
+          nextTasks.map((t) => {
+            const s = shiftMap.get(t.id)
+            return s ? { ...t, start_time: s.start_time, end_time: s.end_time } : t
+          })
+        )
+
+        const effStart = resizedTask ? getEffectiveTaskStartTime(resizedTask) : undefined
+        try {
+          await Promise.all([
+            fetch(`/api/tasks/${taskId}`, {
+              method: "PUT",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                ...(effStart ? { start_time: effStart } : {}),
+                end_time: currentEndSlot,
+              }),
+            }),
+            shifts.length > 0 ? persistTaskTimeShifts(shifts) : Promise.resolve(),
+          ])
           // No popup notification on resize per user request
         } catch (err) {
           console.error("Error saving task resize:", err)
@@ -1470,10 +1971,36 @@ export default function NewCalendarPage() {
 
     try {
       setModalLoading((prev) => ({ ...prev, create: true }))
+      const startDate = newTask.start_date || formatDate(new Date())
+      const endDate = newTask.end_date && newTask.end_date >= startDate ? newTask.end_date : startDate
+      const isMulti = startDate !== endDate
+
+      let finalStart = newTask.start_time || "10:00"
+      if (!ALL_SLOTS.includes(finalStart)) finalStart = "10:00"
+      const origSlots = getTaskOccupiedSlots(finalStart, newTask.end_time || finalStart)
+      let finalEnd = origSlots[origSlots.length - 1]
+
+      // Ensure we never overlap an existing multi-day card
+      if (hasMultiDayCollision(tasks, startDate, endDate, finalStart, finalEnd)) {
+        const freeSlot = findFreeMultiDaySlot(tasks, startDate, endDate, finalStart, origSlots.length)
+        if (!freeSlot) {
+          showNotification(
+            "Semua slot waktu pada rentang tanggal tersebut sudah ditempati card multi-day lain.",
+            "Slot Penuh",
+            "warning"
+          )
+          return
+        }
+        finalStart = freeSlot.start_time
+        finalEnd = freeSlot.end_time
+      }
+
       const taskData = {
         ...newTask,
-        start_date: newTask.start_date || formatDate(new Date()),
-        end_date: newTask.end_date || newTask.start_date || formatDate(new Date()),
+        start_date: startDate,
+        end_date: endDate,
+        start_time: finalStart,
+        end_time: finalEnd,
       }
 
       const response = await fetch("/api/tasks", {
@@ -1485,15 +2012,33 @@ export default function NewCalendarPage() {
       const data = await response.json()
 
       if (response.ok) {
-        if (typeof window !== "undefined" && data.task?.id) {
-          if (newTask.end_time) {
-            localStorage.setItem(`uno_task_endtime_${data.task.id}`, newTask.end_time)
-          }
-          if (newTask.start_time) {
-            localStorage.setItem(`uno_task_starttime_${data.task.id}`, newTask.start_time)
-          }
+        const createdTask: Task = { ...data.task, start_time: finalStart, end_time: finalEnd }
+        const nextTasks = [...tasks, createdTask]
+
+        const shifts = isMulti
+          ? computeSingleDayShiftsForDates(nextTasks, getDateRangeStrings(startDate, endDate))
+          : []
+        const shiftMap = new Map(shifts.map((s) => [s.id, s]))
+
+        if (typeof window !== "undefined" && createdTask.id) {
+          localStorage.setItem(`uno_task_starttime_${createdTask.id}`, finalStart)
+          localStorage.setItem(`uno_task_endtime_${createdTask.id}`, finalEnd)
+          shifts.forEach((s) => {
+            localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
+            localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
+          })
         }
-        setTasks((prev) => [...prev, { ...data.task, end_time: newTask.end_time, start_time: newTask.start_time }])
+
+        lastAutoSyncedSigRef.current = ""
+        setTasks(
+          nextTasks.map((t) => {
+            const s = shiftMap.get(t.id)
+            return s ? { ...t, start_time: s.start_time, end_time: s.end_time } : t
+          })
+        )
+        if (shifts.length > 0) {
+          await persistTaskTimeShifts(shifts)
+        }
         resetForm()
       } else {
         showNotification(`Failed to create task: ${data.error}`, "Create Task Failed", "error")
@@ -1511,29 +2056,88 @@ export default function NewCalendarPage() {
 
     try {
       setModalLoading((prev) => ({ ...prev, update: true }))
-      if (typeof window !== "undefined" && newTask.end_time) {
-        localStorage.setItem(`uno_task_endtime_${editingTask.id}`, newTask.end_time)
+      const startDate = newTask.start_date || editingTask.start_date
+      const endDate = newTask.end_date && newTask.end_date >= startDate ? newTask.end_date : startDate
+      const isMulti = startDate !== endDate
+
+      let finalStart = newTask.start_time || getEffectiveTaskStartTime(editingTask)
+      if (!ALL_SLOTS.includes(finalStart)) finalStart = "10:00"
+      const origSlots = getTaskOccupiedSlots(finalStart, newTask.end_time || finalStart)
+      let finalEnd = origSlots[origSlots.length - 1]
+
+      // Ensure edited task never overlaps an existing multi-day card
+      if (hasMultiDayCollision(tasks, startDate, endDate, finalStart, finalEnd, editingTask.id)) {
+        const freeSlot = findFreeMultiDaySlot(
+          tasks,
+          startDate,
+          endDate,
+          finalStart,
+          origSlots.length,
+          editingTask.id
+        )
+        if (!freeSlot) {
+          showNotification(
+            "Semua slot waktu pada rentang tanggal tersebut sudah ditempati card multi-day lain.",
+            "Slot Penuh",
+            "warning"
+          )
+          return
+        }
+        finalStart = freeSlot.start_time
+        finalEnd = freeSlot.end_time
       }
-      if (typeof window !== "undefined" && newTask.start_time) {
-        localStorage.setItem(`uno_task_starttime_${editingTask.id}`, newTask.start_time)
+
+      const payload = {
+        ...newTask,
+        start_date: startDate,
+        end_date: endDate,
+        start_time: finalStart,
+        end_time: finalEnd,
       }
 
       const response = await fetch(`/api/tasks/${editingTask.id}`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(newTask),
+        body: JSON.stringify(payload),
       })
 
       const data = await response.json()
 
       if (response.ok) {
-        setTasks((prev) =>
-          prev.map((t) =>
-            t.id === editingTask.id
-              ? { ...t, ...data.task, start_time: newTask.start_time, end_time: newTask.end_time }
-              : t
-          )
+        const updatedTask: Task = {
+          ...editingTask,
+          ...data.task,
+          start_date: startDate,
+          end_date: endDate,
+          start_time: finalStart,
+          end_time: finalEnd,
+        }
+        const nextTasks = tasks.map((t) => (t.id === editingTask.id ? updatedTask : t))
+
+        const shifts = isMulti
+          ? computeSingleDayShiftsForDates(nextTasks, getDateRangeStrings(startDate, endDate))
+          : []
+        const shiftMap = new Map(shifts.map((s) => [s.id, s]))
+
+        if (typeof window !== "undefined") {
+          localStorage.setItem(`uno_task_starttime_${editingTask.id}`, finalStart)
+          localStorage.setItem(`uno_task_endtime_${editingTask.id}`, finalEnd)
+          shifts.forEach((s) => {
+            localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
+            localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
+          })
+        }
+
+        lastAutoSyncedSigRef.current = ""
+        setTasks(
+          nextTasks.map((t) => {
+            const s = shiftMap.get(t.id)
+            return s ? { ...t, start_time: s.start_time, end_time: s.end_time } : t
+          })
         )
+        if (shifts.length > 0) {
+          await persistTaskTimeShifts(shifts)
+        }
         resetForm()
       } else {
         showNotification(`Failed to update task: ${data.error}`, "Update Task Failed", "error")
@@ -1591,6 +2195,25 @@ export default function NewCalendarPage() {
       }
     })
     const newTitle = `${baseTitle} ${maxNum + 1}`
+    const isMulti = editingTask.start_date !== editingTask.end_date
+    let dupStart = getEffectiveTaskStartTime(editingTask)
+    let dupEnd = getEffectiveTaskEndTime(editingTask)
+    if (isMulti) {
+      const span = getTaskOccupiedSlots(dupStart, dupEnd).length
+      const freeSlot = findFreeMultiDaySlot(tasks, editingTask.start_date, editingTask.end_date, dupStart, span)
+      if (!freeSlot) {
+        setDuplicateLoading(false)
+        showNotification(
+          "Semua slot waktu pada rentang tanggal tersebut sudah ditempati card multi-day lain.",
+          "Slot Penuh",
+          "warning"
+        )
+        return
+      }
+      dupStart = freeSlot.start_time
+      dupEnd = freeSlot.end_time
+    }
+
     const newTaskData = {
       ...editingTask,
       id: undefined,
@@ -1598,6 +2221,8 @@ export default function NewCalendarPage() {
       updated_at: undefined,
       title: newTitle,
       type: editingTask.type,
+      start_time: dupStart,
+      end_time: dupEnd,
     }
     fetch("/api/tasks", {
       method: "POST",
@@ -1606,7 +2231,14 @@ export default function NewCalendarPage() {
     })
       .then((res) => res.json())
       .then((data) => {
-        if (data.task) setTasks((prev) => [...prev, data.task])
+        if (data.task) {
+          if (typeof window !== "undefined") {
+            localStorage.setItem(`uno_task_starttime_${data.task.id}`, dupStart)
+            localStorage.setItem(`uno_task_endtime_${data.task.id}`, dupEnd)
+          }
+          lastAutoSyncedSigRef.current = ""
+          setTasks((prev) => [...prev, { ...data.task, start_time: dupStart, end_time: dupEnd }])
+        }
         setIsCreateModalOpen(false)
         resetForm()
       })
@@ -1717,6 +2349,7 @@ export default function NewCalendarPage() {
         })
       }
 
+      lastAutoSyncedSigRef.current = ""
       setTasks([...tasks, ...data.tasks])
       setIsRecurringModalOpen(false)
       setRecurringTasksToAdd([])
@@ -2206,10 +2839,8 @@ export default function NewCalendarPage() {
                   })}
                 </div>
 
-                {/* 2. Jam 09:00 AM Slot with Multi-Day Cards & Single-Day 09:00 tasks */}
+                {/* 2. Unified Morning (09:00-11:00), Lunch Break (12:00-13:00), & Afternoon (13:00-17:00) Grids */}
                 {(() => {
-                  const rendered0900TaskIds = new Set<string>()
-
                   const renderSingleDayTaskCard = (
                     task: Task,
                     isMultiInCell: boolean = false,
@@ -2374,358 +3005,219 @@ export default function NewCalendarPage() {
                     )
                   }
 
-                  return (
-                    <>
-                      <div className="flex flex-col gap-2 mb-2">
-                        {loading ? (
-                          <div
-                            className="grid gap-2 items-stretch animate-pulse"
-                            style={{ gridTemplateColumns: GRID_TEMPLATE }}
+                  const renderMultiDayTaskCard = (
+                    item: PlacedMultiDayItem,
+                    sessionSlots: typeof MORNING_TIME_SLOTS
+                  ) => {
+                    const statusHex =
+                      statusOptions[item.task.status]?.hex ||
+                      (item.task.status.toLowerCase() === "done"
+                        ? "#0bc144"
+                        : isTaskSkipped(item.task)
+                        ? "#7ed321"
+                        : item.task.status.toLowerCase() === "pending"
+                        ? "#ec4899"
+                        : undefined)
+                    const theme = getCardTheme(item.task.status, statusHex)
+                    const totalDays = getDaysDifference(item.task.start_date, item.task.end_date) + 1
+
+                    const resolveSelfDropCell = (e: React.DragEvent<HTMLDivElement>) => {
+                      const rect = e.currentTarget.getBoundingClientRect()
+                      const relX = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / rect.width))
+                      const relY = Math.max(0, Math.min(0.9999, (e.clientY - rect.top) / rect.height))
+                      const colOffset = Math.floor(relX * item.colSpan)
+                      const rowOffset = Math.floor(relY * item.rowSpan)
+                      const targetCol = Math.min(6, item.startCol + colOffset)
+                      const targetRow = Math.min(sessionSlots.length - 1, item.startRowIdx + rowOffset)
+                      return {
+                        targetDateStr: formatDate(weekDays[targetCol]),
+                        targetSlot: sessionSlots[targetRow].slot,
+                      }
+                    }
+
+                    return (
+                      <div
+                        key={`multi-${item.task.id}`}
+                        draggable={!resizingTask}
+                        onDragStart={(e) => {
+                          e.stopPropagation()
+                          e.dataTransfer.setData("text/plain", item.task.id)
+                          setDraggedTask(item.task)
+                        }}
+                        onDragEnd={() => {
+                          setDraggedTask(null)
+                          setDropTarget(null)
+                        }}
+                        onDragOver={(e) => {
+                          if (!draggedTask) return
+                          e.stopPropagation()
+                          if (draggedTask.id === item.task.id) {
+                            const { targetDateStr, targetSlot } = resolveSelfDropCell(e)
+                            const blocked = Boolean(getDropPlacement(draggedTask, targetDateStr, targetSlot).collidingMulti)
+                            e.preventDefault()
+                            e.dataTransfer.dropEffect = blocked ? "none" : "move"
+                            const key = `${targetDateStr}_${targetSlot}`
+                            if (dropTarget !== key) setDropTarget(key)
+                          } else {
+                            // Existing multi-day card cannot be overlapped or displaced
+                            e.dataTransfer.dropEffect = "none"
+                          }
+                        }}
+                        onDrop={(e) => {
+                          if (!draggedTask) return
+                          e.preventDefault()
+                          e.stopPropagation()
+                          if (draggedTask.id === item.task.id) {
+                            const { targetDateStr, targetSlot } = resolveSelfDropCell(e)
+                            handleDropTask(targetDateStr, targetSlot)
+                          }
+                        }}
+                        onClick={(e) => {
+                          if (isResizingRef.current) {
+                            e.stopPropagation()
+                            e.preventDefault()
+                            return
+                          }
+                          e.stopPropagation()
+                          handleEditTask(item.task)
+                        }}
+                        style={{
+                          gridColumn: `${item.startCol + 2} / span ${item.colSpan}`,
+                          gridRow: `${item.startRowIdx + 1} / span ${item.rowSpan}`,
+                          ...theme.cardStyle,
+                        }}
+                        className={`rounded-2xl px-3.5 py-2 border shadow-2xs hover:shadow-md transition-all duration-150 cursor-grab active:cursor-grabbing overflow-hidden group/card relative z-10 min-w-0 w-full ${
+                          item.rowSpan > 1
+                            ? "flex flex-col justify-between min-h-[116px] h-full"
+                            : "flex items-center justify-between gap-2 min-h-[58px] h-full"
+                        } ${
+                          draggedTask?.id === item.task.id ? "opacity-40 scale-[0.98]" : ""
+                        }`}
+                      >
+                        <div className="flex flex-col justify-center min-w-0 flex-1">
+                          <h4
+                            className={`text-[13px] font-bold tracking-tight group-hover/card:opacity-85 transition-opacity ${
+                              item.rowSpan > 1 ? "line-clamp-3 break-words leading-snug" : "truncate"
+                            }`}
+                            style={theme.textStyle}
+                            title={item.task.title}
                           >
-                            <div
-                              style={{ gridColumn: "1 / span 1", gridRow: "1 / span 1" }}
-                              className="w-[56px] min-w-[56px] text-[11px] font-medium text-gray-400 text-right pr-2 flex items-center justify-end"
-                            >
-                              09:00
-                            </div>
-                            <div
-                              style={{
-                                gridColumn: "2 / span 3",
-                                gridRow: "1 / span 1",
-                              }}
-                              className="rounded-2xl min-h-[56px] h-full px-3.5 py-2.5 bg-gray-100/90 border border-gray-200/60 shadow-2xs flex items-center justify-between gap-3 overflow-hidden"
-                            >
-                              <div className="space-y-1.5 flex-1 min-w-0">
-                                <div className="h-3.5 bg-gray-200/90 rounded-md w-3/5" />
-                                <div className="h-2.5 bg-gray-200/60 rounded-md w-1/4" />
-                              </div>
-                              <div className="h-5 w-16 bg-gray-200/80 rounded-full shrink-0" />
-                            </div>
-                            <div
-                              style={{
-                                gridColumn: "5 / span 2",
-                                gridRow: "1 / span 1",
-                              }}
-                              className="rounded-2xl min-h-[56px] h-full px-3.5 py-2.5 bg-gray-100/90 border border-gray-200/60 shadow-2xs flex items-center justify-between gap-3 overflow-hidden"
-                            >
-                              <div className="space-y-1.5 flex-1 min-w-0">
-                                <div className="h-3.5 bg-gray-200/90 rounded-md w-4/6" />
-                                <div className="h-2.5 bg-gray-200/60 rounded-md w-1/3" />
-                              </div>
-                              <div className="h-5 w-14 bg-gray-200/80 rounded-full shrink-0" />
-                            </div>
-                            <div
-                              style={{
-                                gridColumn: "7 / span 1",
-                                gridRow: "1 / span 1",
-                              }}
-                              className="rounded-2xl border border-dashed border-gray-200/60 min-h-[56px] h-full opacity-40"
-                            />
-                            <div
-                              style={{
-                                gridColumn: "8 / span 1",
-                                gridRow: "1 / span 1",
-                              }}
-                              className="rounded-2xl border border-dashed border-gray-200/60 min-h-[56px] h-full opacity-40"
-                            />
-                          </div>
-                        ) : multiDayTracks.length > 0 ? (
-                          multiDayTracks.map((trackItems, trackIdx) => {
-                            const occupiedCols = new Set<number>()
-                            trackItems.forEach((item) => {
-                              for (let c = item.startCol; c <= item.endCol; c++) {
-                                occupiedCols.add(c)
-                              }
-                            })
+                            {item.task.title}
+                          </h4>
+                          <span
+                            className="text-[10px] font-medium truncate mt-0.5"
+                            style={theme.subtextStyle}
+                          >
+                            {totalDays} days
+                          </span>
+                        </div>
 
-                            const trackTimeSlot = "09:00"
-                            const trackTimeLabel = trackIdx === 0 ? "09:00" : ""
-
-                            return (
-                              <div
-                                key={`track-${trackIdx}`}
-                                className="grid gap-2 items-stretch"
-                                style={{ gridTemplateColumns: GRID_TEMPLATE }}
+                        <div className={item.rowSpan > 1 ? "flex items-center justify-between mt-1" : "shrink-0"}>
+                          <Popover
+                            open={openPopovers[item.task.id] || false}
+                            onOpenChange={(open) => setOpenPopovers((prev) => ({ ...prev, [item.task.id]: open }))}
+                          >
+                            <PopoverTrigger asChild>
+                              <button
+                                type="button"
+                                onClick={(e) => e.stopPropagation()}
+                                className="text-[10px] font-bold text-white px-2.5 py-0.5 rounded-full shrink-0 shadow-2xs hover:opacity-90 active:scale-95 transition-all truncate max-w-[110px] cursor-pointer"
+                                style={{
+                                  backgroundColor: theme.badgeBg,
+                                }}
+                                title="Click to quick change status"
                               >
-                                <div
-                                  style={{ gridColumn: "1 / span 1", gridRow: "1 / span 1" }}
-                                  className="w-[56px] min-w-[56px] text-[11px] font-medium text-gray-400 text-right pr-2 flex items-center justify-end"
-                                >
-                                  {trackTimeLabel}
-                                </div>
-
-                                {trackItems.map((item) => {
-                                  const statusHex =
-                                    statusOptions[item.task.status]?.hex ||
-                                    (item.task.status.toLowerCase() === "done"
-                                      ? "#0bc144"
-                                      : isTaskSkipped(item.task)
-                                      ? "#7ed321"
-                                      : item.task.status.toLowerCase() === "pending"
-                                      ? "#ec4899"
-                                      : undefined)
-                                  const theme = getCardTheme(item.task.status, statusHex)
+                                {item.task.status}
+                              </button>
+                            </PopoverTrigger>
+                            <PopoverContent
+                              className="w-[440px] sm:w-[500px] p-3.5 sm:p-4 bg-white rounded-2xl shadow-2xl border border-gray-100 z-50 animate-in fade-in-50 zoom-in-95 duration-150"
+                              align="end"
+                              sideOffset={6}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="flex gap-3 sm:gap-4">
+                                {Object.entries(groupedStatuses).map((entry) => {
+                                  const [columnName, categories] = entry as [string, { [key: string]: string[] }]
                                   return (
-                                    <div
-                                      key={item.task.id}
-                                      draggable={true}
-                                      onDragStart={(e) => {
-                                        e.stopPropagation()
-                                        e.dataTransfer.setData("text/plain", item.task.id)
-                                        setDraggedTask(item.task)
-                                      }}
-                                      onDragEnd={() => {
-                                        setDraggedTask(null)
-                                        setDropTarget(null)
-                                      }}
-                                      onClick={() => handleEditTask(item.task)}
-                                      style={{
-                                        gridColumn: `${item.startCol + 2} / span ${item.span}`,
-                                        gridRow: "1 / span 1",
-                                        ...theme.cardStyle,
-                                        pointerEvents: draggedTask && draggedTask.id !== item.task.id ? "none" : "auto",
-                                      }}
-                                      className={`rounded-2xl min-h-[56px] h-full px-3.5 py-1.5 border shadow-2xs hover:shadow-md transition-all duration-150 cursor-grab active:cursor-grabbing flex items-center justify-between gap-2 overflow-hidden group/card ${
-                                        draggedTask?.id === item.task.id ? "opacity-40 scale-95" : ""
-                                      }`}
-                                    >
-                                      <div className="flex flex-col justify-center min-w-0 flex-1">
-                                        <h4
-                                          className="text-[13px] font-bold truncate tracking-tight group-hover/card:opacity-85 transition-opacity"
-                                          style={theme.textStyle}
-                                          title={item.task.title}
-                                        >
-                                          {item.task.title}
-                                        </h4>
-                                        <span
-                                          className="text-[10px] font-medium truncate"
-                                          style={theme.subtextStyle}
-                                        >
-                                          {item.span} days
-                                        </span>
-                                      </div>
-                                      <Popover
-                                        open={openPopovers[item.task.id] || false}
-                                        onOpenChange={(open) => setOpenPopovers((prev) => ({ ...prev, [item.task.id]: open }))}
-                                      >
-                                        <PopoverTrigger asChild>
-                                          <button
-                                            type="button"
-                                            onClick={(e) => e.stopPropagation()}
-                                            className="text-[10px] font-bold text-white px-2.5 py-0.5 rounded-full shrink-0 shadow-2xs hover:opacity-90 active:scale-95 transition-all truncate max-w-[110px] cursor-pointer"
-                                            style={{
-                                              backgroundColor: theme.badgeBg,
-                                            }}
-                                            title="Click to quick change status"
-                                          >
-                                            {item.task.status}
-                                          </button>
-                                        </PopoverTrigger>
-                                        <PopoverContent
-                                          className="w-[440px] sm:w-[500px] p-3.5 sm:p-4 bg-white rounded-2xl shadow-2xl border border-gray-100 z-50 animate-in fade-in-50 zoom-in-95 duration-150"
-                                          align="end"
-                                          sideOffset={6}
-                                          onClick={(e) => e.stopPropagation()}
-                                        >
-                                          <div className="flex gap-3 sm:gap-4">
-                                            {Object.entries(groupedStatuses).map((entry) => {
-                                              const [columnName, categories] = entry as [string, { [key: string]: string[] }]
-                                              return (
-                                                <div key={columnName} className="flex-1 space-y-3">
-                                                  {Object.entries(categories).map(([category, statuses]) => {
-                                                    if (statuses.length === 0) return null
-                                                    return (
-                                                      <div key={category} className="space-y-1">
-                                                        <div className="px-2.5 py-1.5 text-xs font-bold text-gray-500 bg-gray-50/90 rounded-lg">
-                                                          {category}
-                                                        </div>
-                                                        <div className="space-y-1">
-                                                          {statuses.map((status: string) => (
-                                                            <button
-                                                              key={status}
-                                                              type="button"
-                                                              className={`w-full text-left px-2.5 py-1.5 text-[13px] font-medium hover:bg-gray-100 rounded-lg flex items-center gap-2.5 cursor-pointer transition-colors ${
-                                                                item.task.status === status ? "bg-blue-50/90 font-bold text-blue-950" : ""
-                                                              }`}
-                                                              onClick={(e) => {
-                                                                e.stopPropagation()
-                                                                handleQuickStatusChange(item.task.id, status)
-                                                              }}
-                                                            >
-                                                              <div
-                                                                className="w-3.5 h-3.5 rounded-full shrink-0 shadow-2xs"
-                                                                style={{
-                                                                  backgroundColor:
-                                                                    statusOptions[status]?.hex || "#888",
-                                                                }}
-                                                              />
-                                                              <span className="truncate text-gray-800">{status}</span>
-                                                            </button>
-                                                          ))}
-                                                        </div>
-                                                      </div>
-                                                    )
-                                                  })}
-                                                </div>
-                                              )
-                                            })}
+                                    <div key={columnName} className="flex-1 space-y-3">
+                                      {Object.entries(categories).map(([category, statuses]) => {
+                                        if (statuses.length === 0) return null
+                                        return (
+                                          <div key={category} className="space-y-1">
+                                            <div className="px-2.5 py-1.5 text-xs font-bold text-gray-500 bg-gray-50/90 rounded-lg">
+                                              {category}
+                                            </div>
+                                            <div className="space-y-1">
+                                              {statuses.map((status: string) => (
+                                                <button
+                                                  key={status}
+                                                  type="button"
+                                                  className={`w-full text-left px-2.5 py-1.5 text-[13px] font-medium hover:bg-gray-100 rounded-lg flex items-center gap-2.5 cursor-pointer transition-colors ${
+                                                    item.task.status === status ? "bg-blue-50/90 font-bold text-blue-950" : ""
+                                                  }`}
+                                                  onClick={(e) => {
+                                                    e.stopPropagation()
+                                                    handleQuickStatusChange(item.task.id, status)
+                                                  }}
+                                                >
+                                                  <div
+                                                    className="w-3.5 h-3.5 rounded-full shrink-0 shadow-2xs"
+                                                    style={{
+                                                      backgroundColor:
+                                                        statusOptions[status]?.hex || "#888",
+                                                    }}
+                                                  />
+                                                  <span className="truncate text-gray-800">{status}</span>
+                                                </button>
+                                              ))}
+                                            </div>
                                           </div>
-                                        </PopoverContent>
-                                      </Popover>
-                                    </div>
-                                  )
-                                })}
-
-                                {/* OPSI 1: Placeholder dashed cells or single-day tasks for unoccupied days in this track */}
-                                {weekDays.map((day, colIdx) => {
-                                  if (occupiedCols.has(colIdx)) return null
-                                  const dateStr = formatDate(day)
-                                  const isToday = dateStr === todayDateStr
-                                  const cellKey = `${dateStr}_${trackTimeSlot}_track_${trackIdx}`
-                                  const isDropTarget = dropTarget === cellKey
-
-                                  // Single-day tasks at 09:00 for this day that haven't been rendered yet
-                                  const cellTasks = (singleDaySlotMap[`${dateStr}_09:00`] || []).filter(
-                                    (t) => !rendered0900TaskIds.has(t.id)
-                                  )
-
-                                  if (cellTasks.length > 0) {
-                                    cellTasks.forEach((t) => rendered0900TaskIds.add(t.id))
-                                    return (
-                                      <div
-                                        key={`cell-0900-${trackIdx}-${dateStr}`}
-                                        style={{
-                                          gridColumn: `${colIdx + 2} / span 1`,
-                                          gridRow: "1 / span 1",
-                                        }}
-                                        className="min-h-[56px] h-full flex flex-col justify-center gap-1.5 min-w-0 w-full p-0.5"
-                                      >
-                                        {cellTasks.map((t) => renderSingleDayTaskCard(t, cellTasks.length > 1))}
-                                      </div>
-                                    )
-                                  }
-
-                                  return (
-                                    <div
-                                      key={`empty-${trackIdx}-${dateStr}`}
-                                      onClick={() => handleNewTaskClick(dateStr)}
-                                      onDragOver={(e) => {
-                                        e.preventDefault()
-                                        e.dataTransfer.dropEffect = "move"
-                                        if (dropTarget !== cellKey) setDropTarget(cellKey)
-                                      }}
-                                      onDragLeave={() => {
-                                        if (dropTarget === cellKey) setDropTarget(null)
-                                      }}
-                                      onDrop={(e) => {
-                                        e.preventDefault()
-                                        handleDropTask(dateStr, trackTimeSlot)
-                                      }}
-                                      style={{
-                                        gridColumn: `${colIdx + 2} / span 1`,
-                                        gridRow: "1 / span 1",
-                                      }}
-                                      className={`rounded-2xl border min-h-[56px] h-full p-1 relative transition-all duration-150 flex flex-col justify-center items-center min-w-0 w-full ${
-                                        isDropTarget
-                                          ? "border-2 border-dashed border-indigo-500 bg-indigo-50/70 scale-[1.01]"
-                                          : isToday
-                                          ? "border-dashed border-indigo-200 bg-indigo-50/20 hover:border-indigo-400 hover:bg-indigo-50/40 cursor-pointer group"
-                                          : "border-dashed border-gray-200/90 hover:border-indigo-300 hover:bg-indigo-50/20 cursor-pointer group"
-                                      }`}
-                                      title={`Click to add task on ${dateStr} (${trackTimeSlot})`}
-                                    >
-                                      <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-indigo-400">
-                                        <Plus className="w-3.5 h-3.5" />
-                                      </div>
+                                        )
+                                      })}
                                     </div>
                                   )
                                 })}
                               </div>
-                            )
-                          })
-                        ) : (
-                          <div
-                            className="grid gap-2 items-stretch"
-                            style={{ gridTemplateColumns: GRID_TEMPLATE }}
-                          >
-                            <div
-                              style={{ gridColumn: "1 / span 1", gridRow: "1 / span 1" }}
-                              className="w-[56px] min-w-[56px] text-[11px] font-medium text-gray-400 text-right pr-2 flex items-center justify-end"
-                            >
-                              09:00
-                            </div>
-                            {weekDays.map((day, colIdx) => {
-                              const dateStr = formatDate(day)
-                              const isToday = dateStr === todayDateStr
-                              const cellKey = `${dateStr}_09:00`
-                              const cellTasks = singleDaySlotMap[cellKey] || []
-                              const isDropTarget = dropTarget === cellKey
+                            </PopoverContent>
+                          </Popover>
+                        </div>
 
-                              if (cellTasks.length > 0) {
-                                return (
-                                  <div
-                                    key={dateStr}
-                                    style={{
-                                      gridColumn: `${colIdx + 2} / span 1`,
-                                      gridRow: "1 / span 1",
-                                    }}
-                                    className="min-h-[56px] h-full flex flex-col justify-center gap-1.5 min-w-0 w-full p-0.5"
-                                  >
-                                    {cellTasks.map((t) => renderSingleDayTaskCard(t, cellTasks.length > 1))}
-                                  </div>
-                                )
-                              }
-
-                              return (
-                                <div
-                                  key={dateStr}
-                                  onClick={() => handleNewTaskClick(dateStr)}
-                                  onDragOver={(e) => {
-                                    e.preventDefault()
-                                    e.dataTransfer.dropEffect = "move"
-                                    if (dropTarget !== cellKey) setDropTarget(cellKey)
-                                  }}
-                                  onDragLeave={() => {
-                                    if (dropTarget === cellKey) setDropTarget(null)
-                                  }}
-                                  onDrop={(e) => {
-                                    e.preventDefault()
-                                    handleDropTask(dateStr, "09:00")
-                                  }}
-                                  style={{
-                                    gridColumn: `${colIdx + 2} / span 1`,
-                                    gridRow: "1 / span 1",
-                                  }}
-                                  className={`rounded-2xl border min-h-[56px] h-full p-1 relative transition-all duration-150 flex flex-col justify-center min-w-0 w-full ${
-                                    isDropTarget
-                                      ? "border-2 border-dashed border-indigo-500 bg-indigo-50/70 scale-[1.01]"
-                                      : isToday
-                                      ? "border-dashed border-indigo-200 bg-indigo-50/20 hover:border-indigo-400 hover:bg-indigo-50/40 cursor-pointer group"
-                                      : "border-dashed border-gray-200/90 hover:border-indigo-300 hover:bg-indigo-50/20 cursor-pointer group"
-                                  }`}
-                                >
-                                  <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-indigo-400">
-                                    <Plus className="w-3.5 h-3.5" />
-                                  </div>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        )}
+                        {/* Invisible drag-to-resize handle at bottom edge of multi-day card */}
+                        <div
+                          className="absolute bottom-0 left-0 right-0 h-2.5 cursor-ns-resize z-30 select-none"
+                          onMouseDown={(e) => handleResizeStart(item.task, e)}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            e.preventDefault()
+                          }}
+                          onMouseUp={(e) => {
+                            e.stopPropagation()
+                            e.preventDefault()
+                          }}
+                        />
                       </div>
+                    )
+                  }
 
-                      {/* 3. Regular Single-Day: Morning Grid (10:00 - 11:00) */}
+                  const renderSessionGrid = (
+                    session: "morning" | "afternoon",
+                    sessionSlots: typeof MORNING_TIME_SLOTS
+                  ) => {
+                    const sessionMultiCards = placedMultiDay.filter((item) => item.session === session)
+
+                    return (
                       <div
                         className="grid gap-2"
                         style={{
                           gridTemplateColumns: GRID_TEMPLATE,
-                          gridTemplateRows: "repeat(2, minmax(58px, auto))",
+                          gridTemplateRows: `repeat(${sessionSlots.length}, minmax(58px, auto))`,
                         }}
                       >
-                        {/* Time labels: */}
-                        {MORNING_TIME_SLOTS.map((timeItem, sIdx) => (
+                        {/* Left Column: Time Labels */}
+                        {sessionSlots.map((timeItem, sIdx) => (
                           <div
-                            key={`m-label-${timeItem.slot}`}
+                            key={`${session}-label-${timeItem.slot}`}
                             style={{ gridRow: `${sIdx + 1} / span 1`, gridColumn: "1 / span 1" }}
                             className="w-[56px] min-w-[56px] text-[11px] font-medium text-gray-400 text-right pr-2 flex items-center justify-end"
                           >
@@ -2733,19 +3225,26 @@ export default function NewCalendarPage() {
                           </div>
                         ))}
 
-                        {/* Cells per day */}
+                        {/* Multi-Day Cards placed directly in this session */}
+                        {!loading &&
+                          sessionMultiCards.map((item) => renderMultiDayTaskCard(item, sessionSlots))}
+
+                        {/* Single-Day & Empty Grid Cells */}
                         {weekDays.map((day, dayIdx) => {
                           const dateStr = formatDate(day)
                           const isToday = dateStr === todayDateStr
 
-                          return MORNING_TIME_SLOTS.map((timeItem, sIdx) => {
+                          return sessionSlots.map((timeItem, sIdx) => {
                             const cellKey = `${dateStr}_${timeItem.slot}`
-                            if (slaveSlotSet.has(cellKey)) {
+                            if (!loading && (multiDayOccupiedSet.has(cellKey) || slaveSlotSet.has(cellKey))) {
                               return null
                             }
 
                             const cellTasks = singleDaySlotMap[cellKey] || []
                             const isDropTarget = dropTarget === cellKey
+                            const isBlockedDrop =
+                              isDropTarget &&
+                              Boolean(draggedTask && getDropPlacement(draggedTask, dateStr, timeItem.slot).collidingMulti)
                             const isSkeleton = loading && SKELETON_SLOTS[timeItem.slot]?.includes(dayIdx)
 
                             let maxSpan = 1
@@ -2753,7 +3252,7 @@ export default function NewCalendarPage() {
                               const s = masterSpanMap[t.id] || 1
                               if (s > maxSpan) maxSpan = s
                             })
-                            const allowedSpan = Math.min(maxSpan, 2 - sIdx)
+                            const allowedSpan = Math.min(maxSpan, sessionSlots.length - sIdx)
 
                             return (
                               <div
@@ -2768,9 +3267,10 @@ export default function NewCalendarPage() {
                                   }
                                 }}
                                 onDragOver={(e) => {
-                                  if (loading) return
+                                  if (loading || !draggedTask) return
+                                  const blocked = Boolean(getDropPlacement(draggedTask, dateStr, timeItem.slot).collidingMulti)
                                   e.preventDefault()
-                                  e.dataTransfer.dropEffect = "move"
+                                  e.dataTransfer.dropEffect = blocked ? "none" : "move"
                                   if (dropTarget !== cellKey) setDropTarget(cellKey)
                                 }}
                                 onDragLeave={() => {
@@ -2786,6 +3286,8 @@ export default function NewCalendarPage() {
                                     ? isSkeleton
                                       ? "border-transparent bg-transparent"
                                       : "border-dashed border-gray-100 bg-gray-50/20"
+                                    : isBlockedDrop
+                                    ? "border-2 border-dashed border-rose-400 bg-rose-50/70"
                                     : isDropTarget
                                     ? "border-2 border-dashed border-indigo-500 bg-indigo-50/70 scale-[1.01]"
                                     : cellTasks.length > 0
@@ -2829,6 +3331,13 @@ export default function NewCalendarPage() {
                           })
                         })}
                       </div>
+                    )
+                  }
+
+                  return (
+                    <>
+                      {/* Morning Grid (09:00 - 11:00) */}
+                      {renderSessionGrid("morning", MORNING_TIME_SLOTS)}
 
                       {/* Lunch Break Bar */}
                       <div className="grid grid-cols-[56px_1fr] gap-2 items-center my-2.5 py-0.5">
@@ -2845,120 +3354,7 @@ export default function NewCalendarPage() {
                       </div>
 
                       {/* Afternoon Grid (13:00 - 17:00) */}
-                      <div
-                        className="grid gap-2"
-                        style={{
-                          gridTemplateColumns: GRID_TEMPLATE,
-                          gridTemplateRows: "repeat(5, minmax(58px, auto))",
-                        }}
-                      >
-                        {/* Time labels: */}
-                        {AFTERNOON_TIME_SLOTS.map((timeItem, sIdx) => (
-                          <div
-                            key={`a-label-${timeItem.slot}`}
-                            style={{ gridRow: `${sIdx + 1} / span 1`, gridColumn: "1 / span 1" }}
-                            className="w-[56px] min-w-[56px] text-[11px] font-medium text-gray-400 text-right pr-2 flex items-center justify-end"
-                          >
-                            {timeItem.label}
-                          </div>
-                        ))}
-
-                        {/* Cells per day */}
-                        {weekDays.map((day, dayIdx) => {
-                          const dateStr = formatDate(day)
-                          const isToday = dateStr === todayDateStr
-
-                          return AFTERNOON_TIME_SLOTS.map((timeItem, sIdx) => {
-                            const cellKey = `${dateStr}_${timeItem.slot}`
-                            if (slaveSlotSet.has(cellKey)) {
-                              return null
-                            }
-
-                            const cellTasks = singleDaySlotMap[cellKey] || []
-                            const isDropTarget = dropTarget === cellKey
-                            const isSkeleton = loading && SKELETON_SLOTS[timeItem.slot]?.includes(dayIdx)
-
-                            let maxSpan = 1
-                            cellTasks.forEach((t) => {
-                              const s = masterSpanMap[t.id] || 1
-                              if (s > maxSpan) maxSpan = s
-                            })
-                            const allowedSpan = Math.min(maxSpan, 5 - sIdx)
-
-                            return (
-                              <div
-                                key={cellKey}
-                                style={{
-                                  gridRow: `${sIdx + 1} / span ${allowedSpan}`,
-                                  gridColumn: `${dayIdx + 2} / span 1`,
-                                }}
-                                onClick={() => {
-                                  if (!loading && cellTasks.length === 0) {
-                                    handleNewTaskClick(dateStr, timeItem.slot)
-                                  }
-                                }}
-                                onDragOver={(e) => {
-                                  if (loading) return
-                                  e.preventDefault()
-                                  e.dataTransfer.dropEffect = "move"
-                                  if (dropTarget !== cellKey) setDropTarget(cellKey)
-                                }}
-                                onDragLeave={() => {
-                                  if (dropTarget === cellKey) setDropTarget(null)
-                                }}
-                                onDrop={(e) => {
-                                  if (loading) return
-                                  e.preventDefault()
-                                  handleDropTask(dateStr, timeItem.slot)
-                                }}
-                                className={`rounded-2xl border min-h-[58px] p-1 relative transition-all duration-150 flex flex-col justify-center gap-1 min-w-0 w-full overflow-hidden ${
-                                  loading
-                                    ? isSkeleton
-                                      ? "border-transparent bg-transparent"
-                                      : "border-dashed border-gray-100 bg-gray-50/20"
-                                    : isDropTarget
-                                    ? "border-2 border-dashed border-indigo-500 bg-indigo-50/70 scale-[1.01]"
-                                    : cellTasks.length > 0
-                                    ? "border-transparent bg-transparent"
-                                    : isToday
-                                    ? "border-dashed border-indigo-200 bg-indigo-50/20 hover:border-indigo-400 hover:bg-indigo-50/40 cursor-pointer group"
-                                    : "border-dashed border-gray-200/90 hover:border-indigo-300 hover:bg-indigo-50/20 cursor-pointer group"
-                                }`}
-                              >
-                                {loading ? (
-                                  isSkeleton ? (
-                                    <div className="rounded-2xl px-3 py-2 bg-gray-100/90 border border-gray-200/60 shadow-2xs animate-pulse flex flex-col justify-between h-full min-h-[50px] w-full">
-                                      <div className="space-y-1.5">
-                                        <div className="h-3.5 bg-gray-200/90 rounded-md w-4/5" />
-                                        <div className="h-2.5 bg-gray-200/60 rounded-md w-1/2" />
-                                      </div>
-                                      <div className="flex justify-end mt-1.5">
-                                        <div className="h-4 w-12 bg-gray-200/80 rounded-full" />
-                                      </div>
-                                    </div>
-                                  ) : null
-                                ) : (
-                                  <>
-                                    {cellTasks.length === 0 && (
-                                      <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-indigo-400">
-                                        <Plus className="w-3.5 h-3.5" />
-                                      </div>
-                                    )}
-
-                                    {cellTasks.map((task) =>
-                                      renderSingleDayTaskCard(
-                                        task,
-                                        cellTasks.length > 1,
-                                        masterSpanMap[task.id] || 1
-                                      )
-                                    )}
-                                  </>
-                                )}
-                              </div>
-                            )
-                          })
-                        })}
-                      </div>
+                      {renderSessionGrid("afternoon", AFTERNOON_TIME_SLOTS)}
                     </>
                   )
                 })()}
@@ -3284,11 +3680,11 @@ export default function NewCalendarPage() {
 
         {/* Delete Weekly Tasks Modal (2-Step Verification) */}
         <Dialog open={isDeleteWeeklyModalOpen} onOpenChange={setIsDeleteWeeklyModalOpen}>
-          <DialogContent className="sm:max-w-md bg-white border border-gray-100 rounded-2xl shadow-2xl p-6">
+          <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-md bg-white border border-gray-100 rounded-2xl shadow-2xl p-6 overflow-hidden">
             {deleteWeeklyStep === 1 ? (
               // Step 1: Usual confirmation with list of weekly tasks in current week
-              <div className="space-y-4">
-                <div className="flex items-start gap-3.5">
+              <div className="space-y-4 min-w-0 w-full">
+                <div className="flex items-start gap-3.5 min-w-0 pr-6">
                   <div className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 ${
                     weeklyTasksToDelete.length > 0 ? "bg-rose-50 text-rose-600 border border-rose-100" : "bg-blue-50 text-blue-600 border border-blue-100"
                   }`}>
@@ -3298,11 +3694,11 @@ export default function NewCalendarPage() {
                       <Info className="w-5 h-5 text-blue-600" />
                     )}
                   </div>
-                  <div className="flex-1">
+                  <div className="flex-1 min-w-0">
                     <DialogTitle className="text-base font-bold text-gray-900 tracking-tight">
                       Delete Weekly Tasks
                     </DialogTitle>
-                    <DialogDescription className="text-xs text-gray-500 mt-1">
+                    <DialogDescription className="text-xs text-gray-500 mt-1 break-words">
                       {weeklyTasksToDelete.length > 0 ? (
                         <>
                           Found <span className="font-semibold text-gray-800">{weeklyTasksToDelete.length} weekly recurring task(s)</span> in this week ({weekRangeLabel}).
@@ -3316,24 +3712,24 @@ export default function NewCalendarPage() {
 
                 {weeklyTasksToDelete.length > 0 ? (
                   <>
-                    <div className="p-3 bg-rose-50/70 border border-rose-100 rounded-xl text-xs text-rose-800 leading-relaxed">
+                    <div className="p-3 bg-rose-50/70 border border-rose-100 rounded-xl text-xs text-rose-800 leading-relaxed break-words">
                       Are you sure you want to delete all weekly recurring tasks from this week? This action cannot be undone.
                     </div>
 
-                    <div className="max-h-48 overflow-y-auto space-y-1.5 p-2 bg-gray-50 border border-gray-200 rounded-xl">
+                    <div className="max-h-48 overflow-y-auto overflow-x-hidden space-y-1.5 p-2 bg-gray-50 border border-gray-200 rounded-xl w-full min-w-0">
                       {weeklyTasksToDelete.map((task) => (
                         <div
                           key={task.id}
-                          className="flex items-center justify-between px-2.5 py-1.5 bg-white border border-gray-200 rounded-lg text-xs"
+                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-white border border-gray-200 rounded-lg text-xs min-w-0 w-full"
                         >
-                          <div className="truncate font-medium text-gray-800 pr-2">
+                          <div className="min-w-0 flex-1 truncate font-medium text-gray-800" title={task.title}>
                             {task.title}
                           </div>
                           <div className="flex items-center gap-1.5 shrink-0">
                             <span className="text-[10px] text-gray-500">
                               {new Date(task.start_date).toLocaleDateString("en-US", { weekday: "short" })}
                             </span>
-                            <span className="text-[10px] font-semibold text-blue-600 bg-blue-50 border border-blue-100 px-1.5 py-0.2 rounded">
+                            <span className="text-[10px] font-semibold text-blue-600 bg-blue-50 border border-blue-100 px-1.5 py-0.2 rounded whitespace-nowrap">
                               {getEffectiveTaskStartTime(task)}
                               {getEffectiveTaskEndTime(task) && getEffectiveTaskEndTime(task) !== getEffectiveTaskStartTime(task)
                                 ? ` - ${getEffectiveTaskEndTime(task)}`
@@ -3377,16 +3773,16 @@ export default function NewCalendarPage() {
               </div>
             ) : (
               // Step 2: Final Verification by retyping generated random lowercase word
-              <div className="space-y-4">
-                <div className="flex items-start gap-3.5">
+              <div className="space-y-4 min-w-0 w-full">
+                <div className="flex items-start gap-3.5 min-w-0 pr-6">
                   <div className="w-10 h-10 rounded-full flex items-center justify-center shrink-0 bg-rose-50 text-rose-600 border border-rose-100">
                     <AlertTriangle className="w-5 h-5 text-rose-600" />
                   </div>
-                  <div className="flex-1">
+                  <div className="flex-1 min-w-0">
                     <DialogTitle className="text-base font-bold text-gray-900 tracking-tight">
                       Security Verification
                     </DialogTitle>
-                    <DialogDescription className="text-xs text-gray-500 mt-1">
+                    <DialogDescription className="text-xs text-gray-500 mt-1 break-words">
                       To confirm deletion, please type the random lowercase word below.
                     </DialogDescription>
                   </div>
