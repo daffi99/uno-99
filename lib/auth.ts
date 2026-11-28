@@ -67,6 +67,28 @@ function isMissingTableError(error: any): boolean {
   )
 }
 
+function isRlsError(error: any): boolean {
+  const msg = String(error?.message || error?.details || "").toLowerCase()
+  return error?.code === "42501" || msg.includes("row-level security")
+}
+
+const RLS_HELP_MESSAGE =
+  "Tabel app_users / app_sessions di Supabase masih terkunci Row Level Security (RLS). Jalankan di Supabase SQL Editor: ALTER TABLE app_users DISABLE ROW LEVEL SECURITY; ALTER TABLE app_sessions DISABLE ROW LEVEL SECURITY;"
+
+function readBundledAvatar(): string | undefined {
+  try {
+    if (!fs.existsSync(USERS_FILE)) return undefined
+    const parsed = JSON.parse(fs.readFileSync(USERS_FILE, "utf-8"))
+    const first = Array.isArray(parsed) ? parsed[0] : null
+    if (first?.avatar && typeof first.avatar === "string" && first.avatar.startsWith("data:image/")) {
+      return first.avatar
+    }
+  } catch {
+    // Ignore
+  }
+  return undefined
+}
+
 function defaultOwnerUser(existingAvatar?: string): User {
   const now = new Date().toISOString()
   return {
@@ -144,15 +166,16 @@ function readLocalOwner(): User {
   }
 }
 
-function writeLocalOwner(user: User) {
+function writeLocalOwner(user: User): boolean {
   memoryOwnerUser = user
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true })
     }
     fs.writeFileSync(USERS_FILE, JSON.stringify([user], null, 2))
+    return true
   } catch {
-    // Ignore read-only filesystem errors (e.g. serverless fallback)
+    return false
   }
 }
 
@@ -167,20 +190,25 @@ function readLocalSessions(): Session[] {
   }
 }
 
-function writeLocalSessions(sessions: Session[]) {
+function writeLocalSessions(sessions: Session[]): boolean {
   memorySessions = sessions
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true })
     }
     fs.writeFileSync(SESSIONS_FILE, JSON.stringify(sessions, null, 2))
+    return true
   } catch {
-    // Ignore read-only filesystem errors
+    return false
   }
 }
 
 // --- Core Owner User Operations (Supabase primary -> local fallback) ---
-export async function getOwnerUser(): Promise<{ user: User; storage: "supabase" | "local" }> {
+export async function getOwnerUser(): Promise<{
+  user: User
+  storage: "supabase" | "local"
+  rlsBlocked?: boolean
+}> {
   try {
     const { data, error } = await supabase
       .from("app_users")
@@ -189,18 +217,25 @@ export async function getOwnerUser(): Promise<{ user: User; storage: "supabase" 
       .maybeSingle()
 
     if (error) {
+      if (isRlsError(error)) {
+        return { user: readLocalOwner(), storage: "local", rlsBlocked: true }
+      }
       if (isMissingTableError(error)) {
-        return { user: readLocalOwner(), storage: "local" }
+        return { user: readLocalOwner(), storage: "local", rlsBlocked: false }
       }
       throw error
     }
 
     if (data) {
-      return { user: mapRowToUser(data), storage: "supabase" }
+      const mapped = mapRowToUser(data)
+      if (!mapped.avatar && !mapped.passwordInitialized) {
+        mapped.avatar = readBundledAvatar()
+      }
+      return { user: mapped, storage: "supabase", rlsBlocked: false }
     }
 
-    // Table exists but owner row not seeded yet -> seed single admin Daffi
-    const seeded = defaultOwnerUser()
+    // Table exists but owner row not visible/seeded yet -> seed single admin Daffi
+    const seeded = defaultOwnerUser(readBundledAvatar())
     const { data: inserted, error: insertErr } = await supabase
       .from("app_users")
       .insert({
@@ -216,15 +251,23 @@ export async function getOwnerUser(): Promise<{ user: User; storage: "supabase" 
       .single()
 
     if (insertErr || !inserted) {
-      return { user: readLocalOwner(), storage: "local" }
+      return {
+        user: readLocalOwner(),
+        storage: "local",
+        rlsBlocked: isRlsError(insertErr),
+      }
     }
-    return { user: mapRowToUser(inserted), storage: "supabase" }
+    return { user: mapRowToUser(inserted), storage: "supabase", rlsBlocked: false }
   } catch {
-    return { user: readLocalOwner(), storage: "local" }
+    return { user: readLocalOwner(), storage: "local", rlsBlocked: false }
   }
 }
 
-async function saveOwnerUser(user: User, storage: "supabase" | "local"): Promise<User> {
+async function saveOwnerUser(
+  user: User,
+  storage: "supabase" | "local",
+  rlsBlocked?: boolean
+): Promise<{ user?: User; error?: string }> {
   const updated: User = { ...user, updatedAt: new Date().toISOString() }
   if (storage === "supabase") {
     const { data, error } = await supabase
@@ -243,11 +286,23 @@ async function saveOwnerUser(user: User, storage: "supabase" | "local"): Promise
       .single()
 
     if (!error && data) {
-      return mapRowToUser(data)
+      return { user: mapRowToUser(data) }
     }
+    if (isRlsError(error)) {
+      return { error: RLS_HELP_MESSAGE }
+    }
+    return { error: `Gagal menyimpan ke Supabase: ${error?.message || "Unknown error"}` }
   }
-  writeLocalOwner(updated)
-  return updated
+
+  if (rlsBlocked && process.env.VERCEL) {
+    return { error: RLS_HELP_MESSAGE }
+  }
+
+  const persisted = writeLocalOwner(updated)
+  if (!persisted) {
+    return { error: RLS_HELP_MESSAGE }
+  }
+  return { user: updated }
 }
 
 // 1. Public auth status (does Daffi need initial password setup?)
@@ -255,8 +310,9 @@ export async function getAuthStatus(): Promise<{
   needsInitialSetup: boolean
   owner: { name: string; role: "admin"; avatar?: string }
   storage: "supabase" | "local"
+  rlsBlocked?: boolean
 }> {
-  const { user, storage } = await getOwnerUser()
+  const { user, storage, rlsBlocked } = await getOwnerUser()
   return {
     needsInitialSetup: !user.passwordInitialized || !user.passwordHash,
     owner: {
@@ -265,6 +321,7 @@ export async function getAuthStatus(): Promise<{
       avatar: user.avatar,
     },
     storage,
+    ...(rlsBlocked ? { rlsBlocked: true } : {}),
   }
 }
 
@@ -274,19 +331,23 @@ export async function setupInitialPassword(password: string): Promise<{ user?: S
     return { error: "Password minimal 6 karakter." }
   }
 
-  const { user, storage } = await getOwnerUser()
+  const { user, storage, rlsBlocked } = await getOwnerUser()
   if (user.passwordInitialized && user.passwordHash) {
     return { error: "Password awal sudah pernah dibuat. Silakan login menggunakan password Anda." }
   }
 
-  const saved = await saveOwnerUser(
+  const { user: saved, error } = await saveOwnerUser(
     {
       ...user,
       passwordHash: hashPassword(password),
       passwordInitialized: true,
     },
-    storage
+    storage,
+    rlsBlocked
   )
+  if (error || !saved) {
+    return { error: error || "Gagal menyimpan password awal." }
+  }
   return { user: toSafeUser(saved) }
 }
 
@@ -325,16 +386,19 @@ export async function authenticateOwner(
   return { user: toSafeUser(user) }
 }
 
-// 4. Create Session (30-day option, Supabase primary -> local fallback)
-export async function createSession(userId: string, remember30Days: boolean = true): Promise<Session> {
+// 4. Create Session (30-day option, aligned strictly with active storage backend)
+export async function createSession(
+  userId: string,
+  remember30Days: boolean = true
+): Promise<{ session?: Session; error?: string }> {
   const token = `sess_${crypto.randomBytes(28).toString("hex")}`
   const durationMs = remember30Days ? 30 * 24 * 60 * 60 * 1000 : 24 * 60 * 60 * 1000
   const expiresAt = Date.now() + durationMs
 
   const newSession: Session = { token, userId, expiresAt }
+  const { storage, rlsBlocked } = await getOwnerUser()
 
-  try {
-    // Cleanup expired sessions & insert new one in Supabase
+  if (storage === "supabase") {
     await supabase.from("app_sessions").delete().lt("expires_at", Date.now())
     const { error } = await supabase.from("app_sessions").insert({
       token,
@@ -342,26 +406,35 @@ export async function createSession(userId: string, remember30Days: boolean = tr
       expires_at: expiresAt,
     })
     if (!error) {
-      return newSession
+      return { session: newSession }
     }
-    if (!isMissingTableError(error)) {
-      console.error("Supabase createSession error:", error)
+    if (isRlsError(error)) {
+      return { error: RLS_HELP_MESSAGE }
     }
-  } catch {
-    // Fall back to local sessions
+    return { error: `Gagal membuat sesi di Supabase: ${error.message}` }
+  }
+
+  if (rlsBlocked && process.env.VERCEL) {
+    return { error: RLS_HELP_MESSAGE }
   }
 
   const activeSessions = readLocalSessions().filter((s) => s.expiresAt > Date.now())
   activeSessions.push(newSession)
-  writeLocalSessions(activeSessions)
-  return newSession
+  const persisted = writeLocalSessions(activeSessions)
+  if (!persisted) {
+    return { error: RLS_HELP_MESSAGE }
+  }
+  return { session: newSession }
 }
 
-// 5. Read User by Session Token
+// 5. Read User by Session Token (strictly reads from the same active storage backend)
 export async function getUserByToken(token: string): Promise<SafeUser | null> {
   if (!token) return null
 
-  try {
+  const { user, storage } = await getOwnerUser()
+  if (!user.passwordInitialized) return null
+
+  if (storage === "supabase") {
     const { data: sess, error } = await supabase
       .from("app_sessions")
       .select("*")
@@ -369,25 +442,14 @@ export async function getUserByToken(token: string): Promise<SafeUser | null> {
       .gt("expires_at", Date.now())
       .maybeSingle()
 
-    if (!error) {
-      if (!sess || sess.user_id !== OWNER_USER_ID) return null
-      const { user } = await getOwnerUser()
-      if (!user.passwordInitialized) return null
-      return toSafeUser(user)
-    }
-    if (!isMissingTableError(error)) {
-      console.error("Supabase getUserByToken error:", error)
-    }
-  } catch {
-    // Fall back to local sessions
+    if (error || !sess || sess.user_id !== OWNER_USER_ID) return null
+    return toSafeUser(user)
   }
 
   const sessions = readLocalSessions()
   const session = sessions.find((s) => s.token === token && s.expiresAt > Date.now())
   if (!session || session.userId !== OWNER_USER_ID) return null
 
-  const { user } = await getOwnerUser()
-  if (!user.passwordInitialized) return null
   return toSafeUser(user)
 }
 
@@ -399,7 +461,7 @@ export async function updateOwnerProfile(data: {
   newPassword?: string
   avatar?: string
 }): Promise<{ user?: SafeUser; error?: string }> {
-  const { user, storage } = await getOwnerUser()
+  const { user, storage, rlsBlocked } = await getOwnerUser()
 
   if (data.newPassword) {
     if (data.newPassword.length < 6) {
@@ -427,18 +489,20 @@ export async function updateOwnerProfile(data: {
     user.avatar = data.avatar.trim() || undefined
   }
 
-  const saved = await saveOwnerUser(user, storage)
+  const { user: saved, error } = await saveOwnerUser(user, storage, rlsBlocked)
+  if (error || !saved) {
+    return { error: error || "Gagal menyimpan profil." }
+  }
   return { user: toSafeUser(saved) }
 }
 
 // 7. Revoke Session (Logout)
 export async function revokeSession(token: string): Promise<void> {
   if (!token) return
-  try {
-    const { error } = await supabase.from("app_sessions").delete().eq("token", token)
-    if (!error) return
-  } catch {
-    // Fall back to local sessions
+  const { storage } = await getOwnerUser()
+  if (storage === "supabase") {
+    await supabase.from("app_sessions").delete().eq("token", token)
+    return
   }
   const sessions = readLocalSessions()
   writeLocalSessions(sessions.filter((s) => s.token !== token))

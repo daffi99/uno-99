@@ -14,7 +14,10 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: error || "Gagal membuat password awal." }, { status: 403 })
     }
 
-    const session = await createSession(user.id, remember30Days ?? true)
+    const { session, error: sessionErr } = await createSession(user.id, remember30Days ?? true)
+    if (sessionErr || !session) {
+      return NextResponse.json({ error: sessionErr || "Gagal membuat sesi login." }, { status: 500 })
+    }
     const res = NextResponse.json({
       user,
       token: session.token,

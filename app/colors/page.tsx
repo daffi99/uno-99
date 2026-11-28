@@ -106,7 +106,7 @@ export default function ColorsPage() {
         <div className="max-w-7xl mx-auto py-4 px-4 sm:px-6 lg:px-8 flex justify-between items-center">
           <div className="flex items-center gap-4">
             <h1 className="text-2xl font-bold text-gray-900">Manage Colors</h1>
-            <Link href="/" passHref>
+            <Link href="/new" passHref>
               <Button variant="outline">Calendar</Button>
             </Link>
             <Link href="/settings" passHref>

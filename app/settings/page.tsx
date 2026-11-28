@@ -116,7 +116,7 @@ export default function SettingsPage() {
     <div className="p-4 md:p-8 max-w-4xl mx-auto">
       <header className="flex items-center justify-between mb-8">
         <div className="flex items-center gap-4">
-            <Link href="/" className="p-2 rounded-full hover:bg-gray-100">
+            <Link href="/new" className="p-2 rounded-full hover:bg-gray-100">
                 <ArrowLeft className="w-6 h-6" />
             </Link>
             <h1 className="text-3xl font-bold">Manage Statuses</h1>

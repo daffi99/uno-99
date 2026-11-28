@@ -23,6 +23,11 @@ CREATE TABLE IF NOT EXISTS app_sessions (
 CREATE INDEX IF NOT EXISTS idx_app_sessions_user_id ON app_sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_app_sessions_expires_at ON app_sessions(expires_at);
 
+-- Allow Next.js server routes using NEXT_PUBLIC_SUPABASE_ANON_KEY to read/write auth tables
+-- (matches the existing tasks & statuses tables in this project)
+ALTER TABLE app_users DISABLE ROW LEVEL SECURITY;
+ALTER TABLE app_sessions DISABLE ROW LEVEL SECURITY;
+
 -- Seed single admin owner account (Daffi) awaiting first-time password setup
 INSERT INTO app_users (id, name, email, role, avatar, password_hash, password_initialized)
 VALUES ('u_daffi_admin', 'Daffi', 'daffiyashir@gmail.com', 'admin', NULL, NULL, FALSE)
