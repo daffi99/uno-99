@@ -1,8 +1,14 @@
 import { type NextRequest, NextResponse } from "next/server"
 import { supabase } from "@/lib/supabase"
+import { requireAuthenticatedUser } from "@/lib/auth"
 
 export async function POST(request: NextRequest) {
   try {
+    const user = await requireAuthenticatedUser(request)
+    if (!user) {
+      return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
+    }
+
     const { updates } = await request.json()
 
     if (!Array.isArray(updates) || updates.length === 0) {

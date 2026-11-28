@@ -1,26 +1,30 @@
 import { NextRequest, NextResponse } from "next/server"
-import { authenticateUser, createSession } from "@/lib/auth"
+import { authenticateOwner, createSession, setSessionCookie } from "@/lib/auth"
 
 export async function POST(req: NextRequest) {
   try {
     const { email, password, remember30Days } = await req.json()
 
-    if (!email || !password) {
-      return NextResponse.json({ error: "Email and password are required" }, { status: 400 })
+    if (!password) {
+      return NextResponse.json({ error: "Password wajib diisi." }, { status: 400 })
     }
 
-    const { user, error } = authenticateUser(email, password)
+    const { user, needsInitialSetup, error } = await authenticateOwner(password, email)
     if (error || !user) {
-      return NextResponse.json({ error: error || "Authentication failed" }, { status: 401 })
+      return NextResponse.json(
+        { error: error || "Authentication failed", needsInitialSetup: Boolean(needsInitialSetup) },
+        { status: needsInitialSetup ? 403 : 401 }
+      )
     }
 
-    const session = createSession(user.id, remember30Days ?? true)
-
-    return NextResponse.json({
+    const session = await createSession(user.id, remember30Days ?? true)
+    const res = NextResponse.json({
       user,
       token: session.token,
       expiresAt: session.expiresAt,
     })
+    setSessionCookie(res, session.token, session.expiresAt)
+    return res
   } catch (err: any) {
     return NextResponse.json({ error: err?.message || "Internal server error" }, { status: 500 })
   }

@@ -1,48 +1,31 @@
 import { NextRequest, NextResponse } from "next/server"
-import { getUserByToken, updateUser, deleteUser } from "@/lib/auth"
+import { requireAuthenticatedUser, updateOwnerProfile } from "@/lib/auth"
 
-function getToken(req: NextRequest): string | null {
-  const authHeader = req.headers.get("authorization")
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    return authHeader.slice(7)
-  }
-  return null
-}
+export const dynamic = "force-dynamic"
 
-// Read current user
+// Read current user (from Bearer token or HttpOnly session cookie)
 export async function GET(req: NextRequest) {
   try {
-    const token = getToken(req)
-    if (!token) {
+    const user = await requireAuthenticatedUser(req)
+    if (!user) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
     }
-
-    const user = getUserByToken(token)
-    if (!user) {
-      return NextResponse.json({ error: "Session expired or invalid" }, { status: 401 })
-    }
-
     return NextResponse.json({ user })
   } catch (err: any) {
     return NextResponse.json({ error: err?.message || "Internal server error" }, { status: 500 })
   }
 }
 
-// Update profile / password
+// Update Daffi profile / avatar / password
 export async function PUT(req: NextRequest) {
   try {
-    const token = getToken(req)
-    if (!token) {
+    const currentUser = await requireAuthenticatedUser(req)
+    if (!currentUser) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
     }
 
-    const currentUser = getUserByToken(token)
-    if (!currentUser) {
-      return NextResponse.json({ error: "Session expired or invalid" }, { status: 401 })
-    }
-
     const body = await req.json()
-    const { user, error } = updateUser(currentUser.id, body)
+    const { user, error } = await updateOwnerProfile(body)
 
     if (error || !user) {
       return NextResponse.json({ error: error || "Failed to update profile" }, { status: 400 })
@@ -54,26 +37,10 @@ export async function PUT(req: NextRequest) {
   }
 }
 
-// Delete account
-export async function DELETE(req: NextRequest) {
-  try {
-    const token = getToken(req)
-    if (!token) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 })
-    }
-
-    const currentUser = getUserByToken(token)
-    if (!currentUser) {
-      return NextResponse.json({ error: "Session expired or invalid" }, { status: 401 })
-    }
-
-    const result = deleteUser(currentUser.id)
-    if (!result.success) {
-      return NextResponse.json({ error: result.error || "Failed to delete account" }, { status: 400 })
-    }
-
-    return NextResponse.json({ success: true, message: "Account deleted successfully" })
-  } catch (err: any) {
-    return NextResponse.json({ error: err?.message || "Internal server error" }, { status: 500 })
-  }
+// Owner account deletion is disabled in single-account personal mode
+export async function DELETE() {
+  return NextResponse.json(
+    { error: "Akun utama Daffi tidak dapat dihapus." },
+    { status: 403 }
+  )
 }

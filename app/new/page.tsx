@@ -462,28 +462,46 @@ export default function NewCalendarPage() {
   const [isProfileDropdownOpen, setIsProfileDropdownOpen] = useState(false)
 
   const [authChecking, setAuthChecking] = useState(true)
+  const [authStatus, setAuthStatus] = useState<{
+    needsInitialSetup: boolean
+    owner: { name: string; role: "admin"; avatar?: string }
+    storage: "supabase" | "local"
+  } | null>(null)
   const [currentUser, setCurrentUser] = useState<{
     id: string
     email: string
     name: string
+    role?: "admin"
     avatar?: string
   } | null>(null)
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false)
-  const [authModalMode, setAuthModalMode] = useState<"login" | "register" | "profile">("login")
   const [authLoading, setAuthLoading] = useState(false)
   const [authError, setAuthError] = useState<string | null>(null)
   const [showPassword, setShowPassword] = useState(false)
 
   const [authForm, setAuthForm] = useState({
-    email: "daffi yashir",
+    email: "daffiyashir@gmail.com",
     password: "",
-    name: "daffi yashir",
+    name: "Daffi",
     confirmPassword: "",
     currentPassword: "",
     newPassword: "",
     avatar: "",
     remember30Days: true,
   })
+
+  const getAuthHeaders = (includeJson: boolean = false): Record<string, string> => {
+    const headers: Record<string, string> = {}
+    if (includeJson) headers["Content-Type"] = "application/json"
+    if (typeof window !== "undefined") {
+      const token =
+        localStorage.getItem("uno_auth_token") || sessionStorage.getItem("uno_auth_token")
+      if (token) {
+        headers.Authorization = `Bearer ${token}`
+      }
+    }
+    return headers
+  }
 
   const avatarFileInputRef = useRef<HTMLInputElement>(null)
   const [isUploadingPhoto, setIsUploadingPhoto] = useState(false)
@@ -513,51 +531,114 @@ export default function NewCalendarPage() {
     }
   }
 
-  // Restore auth session on mount
+  // Check single-account status & restore Daffi's session on mount
   useEffect(() => {
-    const token =
-      localStorage.getItem("uno_auth_token") || sessionStorage.getItem("uno_auth_token")
-    if (token) {
-      fetch("/api/auth/me", {
-        headers: { Authorization: `Bearer ${token}` },
-      })
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.user) {
-            setCurrentUser(data.user)
-          } else {
-            localStorage.removeItem("uno_auth_token")
-            sessionStorage.removeItem("uno_auth_token")
-          }
+    let cancelled = false
+    const initAuth = async () => {
+      try {
+        const res = await fetch("/api/auth/status", {
+          headers: getAuthHeaders(false),
+          credentials: "include",
+          cache: "no-store",
         })
-        .catch(() => {
+        if (!res.ok) throw new Error("Failed to load auth status")
+        const data = await res.json()
+        if (cancelled) return
+
+        setAuthStatus({
+          needsInitialSetup: Boolean(data.needsInitialSetup),
+          owner: data.owner || { name: "Daffi", role: "admin" },
+          storage: data.storage === "supabase" ? "supabase" : "local",
+        })
+
+        if (data.user) {
+          setCurrentUser(data.user)
+        } else {
           localStorage.removeItem("uno_auth_token")
           sessionStorage.removeItem("uno_auth_token")
-        })
-        .finally(() => {
-          setAuthChecking(false)
-        })
-    } else {
-      setAuthChecking(false)
+          setCurrentUser(null)
+        }
+      } catch {
+        if (!cancelled) {
+          localStorage.removeItem("uno_auth_token")
+          sessionStorage.removeItem("uno_auth_token")
+          setCurrentUser(null)
+        }
+      } finally {
+        if (!cancelled) setAuthChecking(false)
+      }
+    }
+    initAuth()
+    return () => {
+      cancelled = true
     }
   }, [])
 
-  const openAuthModal = (mode: "login" | "register" | "profile") => {
-    setAuthModalMode(mode)
+  const openProfileModal = () => {
+    if (!currentUser) return
     setAuthError(null)
     setShowPassword(false)
     setShowAvatarUrlInput(false)
-    if (mode === "profile" && currentUser) {
-      setAuthForm((prev) => ({
-        ...prev,
-        name: currentUser.name,
-        email: currentUser.email,
-        avatar: currentUser.avatar || "",
-        currentPassword: "",
-        newPassword: "",
-      }))
-    }
+    setAuthForm((prev) => ({
+      ...prev,
+      name: currentUser.name,
+      email: currentUser.email,
+      avatar: currentUser.avatar || "",
+      currentPassword: "",
+      newPassword: "",
+    }))
     setIsAuthModalOpen(true)
+  }
+
+  const handleSetupPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setAuthError(null)
+    if (authForm.password.length < 6) {
+      setAuthError("Password minimal 6 karakter.")
+      return
+    }
+    if (authForm.password !== authForm.confirmPassword) {
+      setAuthError("Konfirmasi password tidak cocok.")
+      return
+    }
+    setAuthLoading(true)
+    try {
+      const res = await fetch("/api/auth/setup-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({
+          password: authForm.password,
+          remember30Days: authForm.remember30Days,
+        }),
+      })
+      const data = await res.json()
+      if (!res.ok) {
+        throw new Error(data.error || "Gagal menyimpan password awal.")
+      }
+      if (authForm.remember30Days) {
+        localStorage.setItem("uno_auth_token", data.token)
+        sessionStorage.removeItem("uno_auth_token")
+      } else {
+        sessionStorage.setItem("uno_auth_token", data.token)
+        localStorage.removeItem("uno_auth_token")
+      }
+      setAuthStatus((prev) => ({
+        needsInitialSetup: false,
+        owner: {
+          name: data.user.name,
+          role: "admin",
+          avatar: data.user.avatar,
+        },
+        storage: prev?.storage || "local",
+      }))
+      setCurrentUser(data.user)
+      setAuthForm((prev) => ({ ...prev, password: "", confirmPassword: "" }))
+    } catch (err: any) {
+      setAuthError(err?.message || "Gagal menyimpan password awal.")
+    } finally {
+      setAuthLoading(false)
+    }
   }
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
@@ -568,15 +649,18 @@ export default function NewCalendarPage() {
       const res = await fetch("/api/auth/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        credentials: "include",
         body: JSON.stringify({
-          email: authForm.email,
           password: authForm.password,
           remember30Days: authForm.remember30Days,
         }),
       })
       const data = await res.json()
       if (!res.ok) {
-        throw new Error(data.error || "Failed to sign in")
+        if (data.needsInitialSetup) {
+          setAuthStatus((prev) => (prev ? { ...prev, needsInitialSetup: true } : prev))
+        }
+        throw new Error(data.error || "Password salah.")
       }
       if (authForm.remember30Days) {
         localStorage.setItem("uno_auth_token", data.token)
@@ -586,51 +670,9 @@ export default function NewCalendarPage() {
         localStorage.removeItem("uno_auth_token")
       }
       setCurrentUser(data.user)
-      setIsAuthModalOpen(false)
-      showNotification(`Welcome back, ${data.user.name}!`, "Signed In", "success")
+      setAuthForm((prev) => ({ ...prev, password: "" }))
     } catch (err: any) {
       setAuthError(err?.message || "Sign in failed")
-    } finally {
-      setAuthLoading(false)
-    }
-  }
-
-  const handleRegisterSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setAuthLoading(true)
-    setAuthError(null)
-    if (authForm.password !== authForm.confirmPassword) {
-      setAuthError("Passwords do not match")
-      setAuthLoading(false)
-      return
-    }
-    try {
-      const res = await fetch("/api/auth/register", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: authForm.name,
-          email: authForm.email,
-          password: authForm.password,
-          remember30Days: authForm.remember30Days,
-        }),
-      })
-      const data = await res.json()
-      if (!res.ok) {
-        throw new Error(data.error || "Failed to create account")
-      }
-      if (authForm.remember30Days) {
-        localStorage.setItem("uno_auth_token", data.token)
-        sessionStorage.removeItem("uno_auth_token")
-      } else {
-        sessionStorage.setItem("uno_auth_token", data.token)
-        localStorage.removeItem("uno_auth_token")
-      }
-      setCurrentUser(data.user)
-      setIsAuthModalOpen(false)
-      showNotification(`Account created successfully! Welcome, ${data.user.name}!`, "Registered", "success")
-    } catch (err: any) {
-      setAuthError(err?.message || "Registration failed")
     } finally {
       setAuthLoading(false)
     }
@@ -640,15 +682,11 @@ export default function NewCalendarPage() {
     e.preventDefault()
     setAuthLoading(true)
     setAuthError(null)
-    const token =
-      localStorage.getItem("uno_auth_token") || sessionStorage.getItem("uno_auth_token")
     try {
       const res = await fetch("/api/auth/me", {
         method: "PUT",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${token}`,
-        },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify({
           name: authForm.name,
           email: authForm.email,
@@ -662,6 +700,18 @@ export default function NewCalendarPage() {
         throw new Error(data.error || "Failed to update profile")
       }
       setCurrentUser(data.user)
+      setAuthStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              owner: {
+                name: data.user.name,
+                role: "admin",
+                avatar: data.user.avatar,
+              },
+            }
+          : prev
+      )
       setIsAuthModalOpen(false)
       showNotification("Profile updated successfully!", "Profile Updated", "success")
     } catch (err: any) {
@@ -671,49 +721,23 @@ export default function NewCalendarPage() {
     }
   }
 
-  const handleDeleteAccount = () => {
-    showConfirm({
-      title: "Delete Account",
-      message: "Are you sure you want to permanently delete your account? This action cannot be undone.",
-      confirmText: "Delete Account",
-      isDanger: true,
-      onConfirm: async () => {
-        const token =
-          localStorage.getItem("uno_auth_token") || sessionStorage.getItem("uno_auth_token")
-        try {
-          const res = await fetch("/api/auth/me", {
-            method: "DELETE",
-            headers: { Authorization: `Bearer ${token}` },
-          })
-          if (!res.ok) {
-            const data = await res.json()
-            throw new Error(data.error || "Failed to delete account")
-          }
-          localStorage.removeItem("uno_auth_token")
-          sessionStorage.removeItem("uno_auth_token")
-          setCurrentUser(null)
-          setIsAuthModalOpen(false)
-          showNotification("Your account has been deleted.", "Account Deleted", "info")
-        } catch (err: any) {
-          showNotification(err?.message || "Failed to delete account", "Error", "error")
-        }
-      },
-    })
-  }
-
   const handleLogout = async () => {
-    const token =
-      localStorage.getItem("uno_auth_token") || sessionStorage.getItem("uno_auth_token")
-    if (token) {
-      fetch("/api/auth/logout", {
+    try {
+      await fetch("/api/auth/logout", {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      }).catch(() => {})
+        headers: getAuthHeaders(false),
+        credentials: "include",
+      })
+    } catch {
+      // Ignore network errors on logout
     }
     localStorage.removeItem("uno_auth_token")
     sessionStorage.removeItem("uno_auth_token")
     setCurrentUser(null)
-    showNotification("You have been signed out.", "Signed Out", "info")
+    setTasks([])
+    setIsAuthModalOpen(false)
+    setAuthError(null)
+    setAuthForm((prev) => ({ ...prev, password: "", confirmPassword: "" }))
   }
 
   // Drag and drop state
@@ -724,16 +748,29 @@ export default function NewCalendarPage() {
   const [isSyncingTimes, setIsSyncingTimes] = useState(false)
   const [openPopovers, setOpenPopovers] = useState<{ [key: string]: boolean }>({})
 
-  // Drag-to-resize duration state
+  // Drag-to-resize duration (vertical) & multi-day span (horizontal right-edge) state
   const isResizingRef = useRef(false)
   const lastAutoSyncedSigRef = useRef<string>("")
   const [resizingTask, setResizingTask] = useState<{
     taskId: string
     startY: number
+    startSlot: string
     initialEndSlot: string
     currentEndSlot: string
     allowedSlots: string[]
     maxEndIdx: number
+  } | null>(null)
+  const [horizontalResizingTask, setHorizontalResizingTask] = useState<{
+    taskId: string
+    startCol: number
+    initialEndDate: string
+    currentEndDate: string
+    startSlot: string
+    endSlot: string
+    minEndCol: number
+    maxEndCol: number
+    startsBeforeWeek: boolean
+    endsAfterWeek: boolean
   } | null>(null)
 
   const [newTask, setNewTask] = useState<Omit<Task, "id" | "created_at" | "updated_at">>({
@@ -846,8 +883,13 @@ export default function NewCalendarPage() {
     return columns
   }, [statusOptions, statusesLoaded])
 
-  // Fetch real tasks with date range
+  // Fetch real tasks with date range (only when authenticated)
   const fetchTasks = async () => {
+    if (!currentUser) {
+      setTasks([])
+      setLoading(false)
+      return
+    }
     try {
       setLoading(true)
       const prevMonday = new Date(weekDays[0])
@@ -858,7 +900,17 @@ export default function NewCalendarPage() {
       const startQuery = formatDate(prevMonday)
       const endQuery = formatDate(nextSunday)
 
-      const res = await fetch(`/api/tasks?startDate=${startQuery}&endDate=${endQuery}`)
+      const res = await fetch(`/api/tasks?startDate=${startQuery}&endDate=${endQuery}`, {
+        headers: getAuthHeaders(false),
+        credentials: "include",
+      })
+      if (res.status === 401) {
+        localStorage.removeItem("uno_auth_token")
+        sessionStorage.removeItem("uno_auth_token")
+        setCurrentUser(null)
+        setTasks([])
+        return
+      }
       const data = await res.json()
 
       if (data.tasks) {
@@ -900,8 +952,14 @@ export default function NewCalendarPage() {
   }
 
   useEffect(() => {
+    if (authChecking) return
+    if (!currentUser) {
+      setTasks([])
+      setLoading(false)
+      return
+    }
     fetchTasks()
-  }, [currentWeekDate])
+  }, [currentWeekDate, authChecking, currentUser?.id])
 
   // Filter tasks for current week
   const weekTasks = useMemo(() => {
@@ -1207,7 +1265,8 @@ export default function NewCalendarPage() {
     try {
       const res = await fetch("/api/tasks/sync-times", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify({ updates: shifts }),
       })
       if (!res.ok) {
@@ -1239,7 +1298,26 @@ export default function NewCalendarPage() {
     const multiDayList: Task[] = []
     const singleDayList: Task[] = []
 
-    weekTasks.forEach((t) => {
+    const effectiveWeekTasks = weekTasks.map((t) => {
+      if (horizontalResizingTask && horizontalResizingTask.taskId === t.id) {
+        return {
+          ...t,
+          end_date: horizontalResizingTask.currentEndDate,
+          start_time: horizontalResizingTask.startSlot,
+          end_time: horizontalResizingTask.endSlot,
+        }
+      }
+      if (resizingTask && resizingTask.taskId === t.id) {
+        return {
+          ...t,
+          start_time: resizingTask.startSlot,
+          end_time: resizingTask.currentEndSlot,
+        }
+      }
+      return t
+    })
+
+    effectiveWeekTasks.forEach((t) => {
       if (t.start_date !== t.end_date) {
         multiDayList.push(t)
       } else {
@@ -1538,11 +1616,19 @@ export default function NewCalendarPage() {
       slaveSlotSet: slaves,
       autoSyncUpdates: syncUpdates,
     }
-  }, [weekTasks, weekDays, weekStartStr, weekEndStr, resizingTask])
+  }, [weekTasks, weekDays, weekStartStr, weekEndStr, resizingTask, horizontalResizingTask])
 
   // Auto-sync shifted cards to DB on load / after any layout collision so DB always matches UI
   useEffect(() => {
-    if (loading || resizingTask || searchQuery.trim() !== "" || autoSyncUpdates.length === 0) return
+    if (
+      loading ||
+      resizingTask ||
+      horizontalResizingTask ||
+      searchQuery.trim() !== "" ||
+      autoSyncUpdates.length === 0
+    ) {
+      return
+    }
 
     const sig = autoSyncUpdates
       .map((u) => `${u.id}:${u.start_time}:${u.end_time}`)
@@ -1559,7 +1645,7 @@ export default function NewCalendarPage() {
       })
     )
     persistTaskTimeShifts(autoSyncUpdates)
-  }, [autoSyncUpdates, loading, resizingTask, searchQuery])
+  }, [autoSyncUpdates, loading, resizingTask, horizontalResizingTask, searchQuery])
 
   // Navigation handlers
   const handlePrevWeek = () => {
@@ -1749,7 +1835,8 @@ export default function NewCalendarPage() {
     try {
       const saveMovedPromise = fetch(`/api/tasks/${task.id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify({
           title: task.title,
           description: task.description,
@@ -1817,7 +1904,8 @@ export default function NewCalendarPage() {
 
       const res = await fetch("/api/tasks/sync-times", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify({ updates }),
       })
       const data = await res.json()
@@ -1860,7 +1948,8 @@ export default function NewCalendarPage() {
     try {
       const response = await fetch(`/api/tasks/${taskId}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify({
           ...task,
           status: newStatus,
@@ -1875,47 +1964,146 @@ export default function NewCalendarPage() {
     }
   }
 
-  // Resize duration handlers (works for both single-day and multi-day cards, blocked from crossing Lunch or existing multi-day cards)
-  const handleResizeStart = (task: Task, e: React.MouseEvent) => {
-    e.stopPropagation()
-    e.preventDefault()
-    isResizingRef.current = true
-
-    const normStart = getEffectiveTaskStartTime(task)
+  // Compute vertical resize bounds: ONLY allow expanding into completely empty slots below (and shrinking if span > 1)
+  const getVerticalResizeBounds = (
+    task: Task,
+    isMultiInCell: boolean = false,
+    visualStartSlot?: string,
+    visualSpan?: number
+  ): {
+    canResize: boolean
+    maxEndIdx: number
+    startSlot: string
+    endSlot: string
+    allowedSlots: string[]
+  } => {
+    const normStart = visualStartSlot || getEffectiveTaskStartTime(task)
     const isMorning = MORNING_SLOTS.includes(normStart)
     const allowedSlots = isMorning ? MORNING_SLOTS : AFTERNOON_SLOTS
     const startIdx = Math.max(0, allowedSlots.indexOf(normStart))
-    const effEnd = getEffectiveTaskEndTime(task)
-    const initialEndSlot = allowedSlots.includes(effEnd) ? effEnd : normStart
 
-    // Clamp maxEndIdx so resize can never overlap another existing multi-day card
-    let maxEndIdx = allowedSlots.length - 1
-    for (let idx = startIdx + 1; idx < allowedSlots.length; idx++) {
-      if (hasMultiDayCollision(tasks, task.start_date, task.end_date, normStart, allowedSlots[idx], task.id)) {
-        maxEndIdx = idx - 1
-        break
+    let endIdx = startIdx
+    if (visualSpan !== undefined && visualSpan >= 1) {
+      endIdx = Math.min(allowedSlots.length - 1, startIdx + visualSpan - 1)
+    } else {
+      const effEnd = getEffectiveTaskEndTime(task)
+      const foundEnd = allowedSlots.indexOf(effEnd)
+      endIdx = foundEnd >= startIdx ? foundEnd : startIdx
+    }
+
+    if (resizingTask && resizingTask.taskId === task.id) {
+      return {
+        canResize: true,
+        maxEndIdx: resizingTask.maxEndIdx,
+        startSlot: resizingTask.startSlot,
+        endSlot: resizingTask.currentEndSlot,
+        allowedSlots: resizingTask.allowedSlots,
       }
     }
 
+    // Stacked cards sharing a 1-slot cell cannot vertically expand downward
+    if (isMultiInCell && endIdx === startIdx) {
+      return {
+        canResize: false,
+        maxEndIdx: endIdx,
+        startSlot: normStart,
+        endSlot: allowedSlots[endIdx],
+        allowedSlots,
+      }
+    }
+
+    const taskDates = getDateRangeStrings(task.start_date, task.end_date)
+    let maxEmptyEndIdx = endIdx
+
+    for (let idx = endIdx + 1; idx < allowedSlots.length; idx++) {
+      const candSlot = allowedSlots[idx]
+      let blocked = Boolean(
+        hasMultiDayCollision(tasks, task.start_date, task.end_date, normStart, candSlot, task.id)
+      )
+
+      if (!blocked) {
+        for (const d of taskDates) {
+          const cellKey = `${d}_${candSlot}`
+          if (d >= weekStartStr && d <= weekEndStr) {
+            if (
+              multiDayOccupiedSet.has(cellKey) ||
+              slaveSlotSet.has(cellKey) ||
+              (singleDaySlotMap[cellKey] || []).some((other) => other.id !== task.id)
+            ) {
+              blocked = true
+              break
+            }
+          } else {
+            // Check tasks on dates outside the visible week
+            const occupiedOutsideWeek = tasks.some((other) => {
+              if (other.id === task.id) return false
+              if (d < other.start_date || d > other.end_date) return false
+              const otherOccupied = getTaskOccupiedSlots(
+                getEffectiveTaskStartTime(other),
+                getEffectiveTaskEndTime(other)
+              )
+              return otherOccupied.includes(candSlot)
+            })
+            if (occupiedOutsideWeek) {
+              blocked = true
+              break
+            }
+          }
+        }
+      }
+
+      if (blocked) break
+      maxEmptyEndIdx = idx
+    }
+
+    const canExpandDown = maxEmptyEndIdx > endIdx
+    const canShrinkUp = endIdx > startIdx
+    return {
+      canResize: canExpandDown || canShrinkUp,
+      maxEndIdx: maxEmptyEndIdx,
+      startSlot: normStart,
+      endSlot: allowedSlots[endIdx],
+      allowedSlots,
+    }
+  }
+
+  // Vertical resize handlers (restricted strictly to empty slots below, never crossing Lunch Break)
+  const handleResizeStart = (
+    task: Task,
+    e: React.MouseEvent,
+    isMultiInCell: boolean = false,
+    visualStartSlot?: string,
+    visualSpan?: number
+  ) => {
+    e.stopPropagation()
+    e.preventDefault()
+
+    const bounds = getVerticalResizeBounds(task, isMultiInCell, visualStartSlot, visualSpan)
+    if (!bounds.canResize) return
+
+    isResizingRef.current = true
     setResizingTask({
       taskId: task.id,
       startY: e.clientY,
-      initialEndSlot,
-      currentEndSlot: initialEndSlot,
-      allowedSlots,
-      maxEndIdx,
+      startSlot: bounds.startSlot,
+      initialEndSlot: bounds.endSlot,
+      currentEndSlot: bounds.endSlot,
+      allowedSlots: bounds.allowedSlots,
+      maxEndIdx: bounds.maxEndIdx,
     })
   }
 
   useEffect(() => {
     if (!resizingTask) return
 
+    const prevCursor = document.body.style.cursor
+    const prevUserSelect = document.body.style.userSelect
+    document.body.style.cursor = "ns-resize"
+    document.body.style.userSelect = "none"
+
     const handleMouseMove = (e: MouseEvent) => {
-      const { taskId, startY, initialEndSlot, allowedSlots, maxEndIdx } = resizingTask
-      const task = tasks.find((t) => t.id === taskId)
-      if (!task) return
-      const normStart = getEffectiveTaskStartTime(task)
-      const startIdx = allowedSlots.indexOf(normStart)
+      const { startY, startSlot, initialEndSlot, allowedSlots, maxEndIdx } = resizingTask
+      const startIdx = allowedSlots.indexOf(startSlot)
       const initEndIdx = allowedSlots.indexOf(initialEndSlot)
       if (startIdx === -1 || initEndIdx === -1) return
 
@@ -1930,7 +2118,7 @@ export default function NewCalendarPage() {
     }
 
     const handleMouseUp = async () => {
-      const { taskId, currentEndSlot, initialEndSlot } = resizingTask
+      const { taskId, startSlot, currentEndSlot, initialEndSlot } = resizingTask
       setResizingTask(null)
       // Keep isResizingRef true briefly to swallow any trailing click events
       setTimeout(() => {
@@ -1940,9 +2128,11 @@ export default function NewCalendarPage() {
       if (currentEndSlot && currentEndSlot !== initialEndSlot) {
         const prevTasks = tasks
         const resizedTask = tasks.find((t) => t.id === taskId)
-        const nextTasks = tasks.map((t) => (t.id === taskId ? { ...t, end_time: currentEndSlot } : t))
+        const nextTasks = tasks.map((t) =>
+          t.id === taskId ? { ...t, start_time: startSlot, end_time: currentEndSlot } : t
+        )
 
-        // If a multi-day card expanded vertically, shift any newly covered single-day cards and sync to DB
+        // Defensive check if a multi-day card expanded vertically on dates outside the visible week
         const { shifts, unplaceableCount } =
           resizedTask && resizedTask.start_date !== resizedTask.end_date
             ? computeSingleDayShiftsForDates(
@@ -1963,7 +2153,6 @@ export default function NewCalendarPage() {
         const shiftMap = new Map(shifts.map((s) => [s.id, s]))
 
         const prevStorage = new Map<string, { start: string | null; end: string | null }>()
-        const effStart = resizedTask ? getEffectiveTaskStartTime(resizedTask) : undefined
         if (typeof window !== "undefined") {
           const affectedIds = [taskId, ...shifts.map((s) => s.id)]
           affectedIds.forEach((id) => {
@@ -1972,7 +2161,7 @@ export default function NewCalendarPage() {
               end: localStorage.getItem(`uno_task_endtime_${id}`),
             })
           })
-          if (effStart) localStorage.setItem(`uno_task_starttime_${taskId}`, effStart)
+          localStorage.setItem(`uno_task_starttime_${taskId}`, startSlot)
           localStorage.setItem(`uno_task_endtime_${taskId}`, currentEndSlot)
           shifts.forEach((s) => {
             localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
@@ -2004,9 +2193,10 @@ export default function NewCalendarPage() {
           const [res, shiftsOk] = await Promise.all([
             fetch(`/api/tasks/${taskId}`, {
               method: "PUT",
-              headers: { "Content-Type": "application/json" },
+              headers: getAuthHeaders(true),
+              credentials: "include",
               body: JSON.stringify({
-                ...(effStart ? { start_time: effStart } : {}),
+                start_time: startSlot,
                 end_time: currentEndSlot,
               }),
             }),
@@ -2028,10 +2218,291 @@ export default function NewCalendarPage() {
     window.addEventListener("mouseup", handleMouseUp)
 
     return () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevUserSelect
       window.removeEventListener("mousemove", handleMouseMove)
       window.removeEventListener("mouseup", handleMouseUp)
     }
   }, [resizingTask, tasks])
+
+  // Compute right-edge horizontal resize bounds (single-day <-> multi-day & adjust number of days)
+  const getHorizontalResizeBounds = (
+    task: Task,
+    visualStartSlot?: string,
+    visualEndSlot?: string
+  ): {
+    canResize: boolean
+    startCol: number
+    minEndCol: number
+    maxEndCol: number
+    startSlot: string
+    endSlot: string
+    startsBeforeWeek: boolean
+    endsAfterWeek: boolean
+  } => {
+    const startSlot = visualStartSlot || getEffectiveTaskStartTime(task)
+    const endSlot = visualEndSlot || getEffectiveTaskEndTime(task)
+    const startsBeforeWeek = task.start_date < weekStartStr
+    const endsAfterWeek = task.end_date > weekEndStr
+
+    let startCol = 0
+    if (!startsBeforeWeek) {
+      const foundIdx = weekDays.findIndex((d) => formatDate(d) === task.start_date)
+      startCol = foundIdx !== -1 ? foundIdx : 0
+    }
+    const minEndCol = startCol
+
+    // Scan rightward; existing multi-day cards in the same time slot block extension,
+    // while single-day cards are allowed (they will automatically shift downward & sync to DB)
+    let maxEndCol = startCol
+    for (let col = startCol + 1; col <= 6; col++) {
+      const candEndDate = formatDate(weekDays[col])
+      if (hasMultiDayCollision(tasks, task.start_date, candEndDate, startSlot, endSlot, task.id)) {
+        break
+      }
+      maxEndCol = col
+    }
+
+    const isAlreadyMultiDay = task.start_date !== task.end_date
+    const canResize =
+      (horizontalResizingTask !== null && horizontalResizingTask.taskId === task.id) ||
+      isAlreadyMultiDay ||
+      maxEndCol > startCol
+
+    return {
+      canResize,
+      startCol,
+      minEndCol,
+      maxEndCol,
+      startSlot,
+      endSlot,
+      startsBeforeWeek,
+      endsAfterWeek,
+    }
+  }
+
+  // Right-edge horizontal resize start handler
+  const handleHorizontalResizeStart = (
+    task: Task,
+    e: React.MouseEvent,
+    visualStartSlot?: string,
+    visualEndSlot?: string
+  ) => {
+    e.stopPropagation()
+    e.preventDefault()
+
+    const bounds = getHorizontalResizeBounds(task, visualStartSlot, visualEndSlot)
+    if (!bounds.canResize) return
+
+    isResizingRef.current = true
+    setHorizontalResizingTask({
+      taskId: task.id,
+      startCol: bounds.startCol,
+      initialEndDate: task.end_date,
+      currentEndDate: task.end_date,
+      startSlot: bounds.startSlot,
+      endSlot: bounds.endSlot,
+      minEndCol: bounds.minEndCol,
+      maxEndCol: bounds.maxEndCol,
+      startsBeforeWeek: bounds.startsBeforeWeek,
+      endsAfterWeek: bounds.endsAfterWeek,
+    })
+  }
+
+  useEffect(() => {
+    if (!horizontalResizingTask) return
+
+    const prevCursor = document.body.style.cursor
+    const prevUserSelect = document.body.style.userSelect
+    document.body.style.cursor = "ew-resize"
+    document.body.style.userSelect = "none"
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const {
+        taskId,
+        startCol,
+        initialEndDate,
+        minEndCol,
+        maxEndCol,
+        startsBeforeWeek,
+        endsAfterWeek,
+      } = horizontalResizingTask
+      const task = tasks.find((t) => t.id === taskId)
+      if (!task) return
+
+      const colElements = Array.from(
+        document.querySelectorAll<HTMLElement>("[data-day-col-idx]")
+      ).sort((a, b) => Number(a.dataset.dayColIdx) - Number(b.dataset.dayColIdx))
+
+      if (colElements.length === 0) return
+
+      let hoveredCol = colElements.length - 1
+      for (let i = 0; i < colElements.length; i++) {
+        const rect = colElements[i].getBoundingClientRect()
+        if (e.clientX <= rect.right + 4) {
+          hoveredCol = i
+          break
+        }
+      }
+
+      const targetCol = Math.max(minEndCol, Math.min(maxEndCol, hoveredCol))
+      let newEndDate: string
+      if (targetCol === 6 && endsAfterWeek) {
+        newEndDate = initialEndDate
+      } else if (!startsBeforeWeek && targetCol === startCol) {
+        newEndDate = task.start_date
+      } else {
+        newEndDate = formatDate(weekDays[targetCol])
+      }
+
+      if (newEndDate !== horizontalResizingTask.currentEndDate) {
+        setHorizontalResizingTask((prev) => (prev ? { ...prev, currentEndDate: newEndDate } : null))
+      }
+    }
+
+    const handleMouseUp = async () => {
+      const { taskId, currentEndDate, initialEndDate, startSlot, endSlot } = horizontalResizingTask
+      setHorizontalResizingTask(null)
+      // Keep isResizingRef true briefly to swallow trailing click events
+      setTimeout(() => {
+        isResizingRef.current = false
+      }, 200)
+
+      if (!currentEndDate || currentEndDate === initialEndDate) return
+
+      const prevTasks = tasks
+      const resizedTask = tasks.find((t) => t.id === taskId)
+      if (!resizedTask) return
+
+      const finalEndDate = currentEndDate < resizedTask.start_date ? resizedTask.start_date : currentEndDate
+      const isResultMultiDay = resizedTask.start_date !== finalEndDate
+
+      // Safety guard: ensure resulting range does not overlap another existing multi-day card
+      if (
+        hasMultiDayCollision(
+          tasks,
+          resizedTask.start_date,
+          finalEndDate,
+          startSlot,
+          endSlot,
+          taskId
+        )
+      ) {
+        showNotification(
+          "Rentang hari bentrok dengan card multi-day lain yang sudah ada di jam tersebut.",
+          "Slot Tidak Tersedia",
+          "warning"
+        )
+        return
+      }
+
+      const nextTasks = tasks.map((t) =>
+        t.id === taskId
+          ? {
+              ...t,
+              end_date: finalEndDate,
+              start_time: startSlot,
+              end_time: endSlot,
+            }
+          : t
+      )
+
+      // Shift colliding single-day cards across all days covered by the resulting multi-day card
+      const { shifts, unplaceableCount } = isResultMultiDay
+        ? computeSingleDayShiftsForDates(
+            nextTasks,
+            getDateRangeStrings(resizedTask.start_date, finalEndDate)
+          )
+        : { shifts: [], unplaceableCount: 0 }
+
+      if (unplaceableCount > 0) {
+        showNotification(
+          "Semua slot waktu pada salah satu hari sudah penuh oleh card multi-day lain sehingga card single-day tidak dapat digeser.",
+          "Slot Penuh",
+          "warning"
+        )
+        return
+      }
+
+      const shiftMap = new Map(shifts.map((s) => [s.id, s]))
+
+      const prevStorage = new Map<string, { start: string | null; end: string | null }>()
+      if (typeof window !== "undefined") {
+        const affectedIds = [taskId, ...shifts.map((s) => s.id)]
+        affectedIds.forEach((id) => {
+          prevStorage.set(id, {
+            start: localStorage.getItem(`uno_task_starttime_${id}`),
+            end: localStorage.getItem(`uno_task_endtime_${id}`),
+          })
+        })
+        localStorage.setItem(`uno_task_starttime_${taskId}`, startSlot)
+        localStorage.setItem(`uno_task_endtime_${taskId}`, endSlot)
+        shifts.forEach((s) => {
+          localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
+          localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
+        })
+      }
+
+      const rollbackHorizontalResize = () => {
+        if (typeof window !== "undefined") {
+          prevStorage.forEach((vals, id) => {
+            if (vals.start !== null) localStorage.setItem(`uno_task_starttime_${id}`, vals.start)
+            else localStorage.removeItem(`uno_task_starttime_${id}`)
+            if (vals.end !== null) localStorage.setItem(`uno_task_endtime_${id}`, vals.end)
+            else localStorage.removeItem(`uno_task_endtime_${id}`)
+          })
+        }
+        setTasks(prevTasks)
+        showNotification(
+          "Gagal menyimpan perubahan durasi hari ke server. Perubahan dibatalkan agar data tetap sinkron.",
+          "Gagal Menyimpan",
+          "error"
+        )
+      }
+
+      lastAutoSyncedSigRef.current = ""
+      setTasks(
+        nextTasks.map((t) => {
+          const s = shiftMap.get(t.id)
+          return s ? { ...t, start_time: s.start_time, end_time: s.end_time } : t
+        })
+      )
+
+      try {
+        const [res, shiftsOk] = await Promise.all([
+          fetch(`/api/tasks/${taskId}`, {
+            method: "PUT",
+            headers: getAuthHeaders(true),
+            credentials: "include",
+            body: JSON.stringify({
+              start_date: resizedTask.start_date,
+              end_date: finalEndDate,
+              start_time: startSlot,
+              end_time: endSlot,
+            }),
+          }),
+          shifts.length > 0 ? persistTaskTimeShifts(shifts) : Promise.resolve(true),
+        ])
+        if (!res.ok || !shiftsOk) {
+          console.error("Error saving horizontal task resize on server")
+          rollbackHorizontalResize()
+        }
+      } catch (err) {
+        console.error("Error saving horizontal task resize:", err)
+        rollbackHorizontalResize()
+      }
+    }
+
+    window.addEventListener("mousemove", handleMouseMove)
+    window.addEventListener("mouseup", handleMouseUp)
+
+    return () => {
+      document.body.style.cursor = prevCursor
+      document.body.style.userSelect = prevUserSelect
+      window.removeEventListener("mousemove", handleMouseMove)
+      window.removeEventListener("mouseup", handleMouseUp)
+    }
+  }, [horizontalResizingTask, tasks, weekDays])
 
   // Exact Modal Handlers from app/page.tsx
   const resetForm = () => {
@@ -2129,7 +2600,8 @@ export default function NewCalendarPage() {
 
       const response = await fetch("/api/tasks", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify(taskData),
       })
 
@@ -2221,7 +2693,8 @@ export default function NewCalendarPage() {
 
       const response = await fetch(`/api/tasks/${editingTask.id}`, {
         method: "PUT",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify(payload),
       })
 
@@ -2286,6 +2759,8 @@ export default function NewCalendarPage() {
           setModalLoading((prev) => ({ ...prev, delete: true }))
           const response = await fetch(`/api/tasks/${taskId}`, {
             method: "DELETE",
+            headers: getAuthHeaders(false),
+            credentials: "include",
           })
 
           if (response.ok) {
@@ -2350,7 +2825,8 @@ export default function NewCalendarPage() {
     }
     fetch("/api/tasks", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: getAuthHeaders(true),
+      credentials: "include",
       body: JSON.stringify(newTaskData),
     })
       .then((res) => res.json())
@@ -2442,9 +2918,8 @@ export default function NewCalendarPage() {
       })
       const response = await fetch("/api/tasks/recurring", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify({ tasks: tasksToCreate }),
       })
 
@@ -2546,7 +3021,8 @@ export default function NewCalendarPage() {
 
       const response = await fetch("/api/tasks", {
         method: "DELETE",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders(true),
+        credentials: "include",
         body: JSON.stringify({ ids: idsToDelete }),
       })
 
@@ -2600,31 +3076,236 @@ export default function NewCalendarPage() {
   })}`
 
 
+  const whiteBgStyle = (
+    <style
+      dangerouslySetInnerHTML={{
+        __html: `
+          html, body {
+            background-color: #ffffff !important;
+            background: #ffffff !important;
+          }
+          body > div:first-child, main {
+            background-color: #ffffff !important;
+            background: #ffffff !important;
+          }
+          [data-radix-dialog-overlay] {
+            background-color: rgba(0, 0, 0, 0.45) !important;
+            background: rgba(0, 0, 0, 0.45) !important;
+            backdrop-filter: blur(4px) !important;
+            -webkit-backdrop-filter: blur(4px) !important;
+            position: fixed !important;
+            inset: 0 !important;
+            z-index: 50 !important;
+          }
+        `,
+      }}
+    />
+  )
+
+  // Clean pure white state while verifying session (no full-screen spinner overlay)
+  if (authChecking) {
+    return (
+      <>
+        {whiteBgStyle}
+        <div className="min-h-screen w-full bg-white" />
+      </>
+    )
+  }
+
+  // Mandatory Personal Login / First-Time Initial Password Setup Gate (strictly tied to Daffi Admin)
+  if (!currentUser) {
+    const isInitialSetup = Boolean(authStatus?.needsInitialSetup)
+    const ownerName = authStatus?.owner?.name || "Daffi"
+    const ownerAvatar = authStatus?.owner?.avatar
+
+    return (
+      <>
+        {whiteBgStyle}
+        <div className="min-h-[82vh] w-full bg-white text-gray-900 font-sans antialiased flex items-center justify-center px-4 py-10">
+          <div className="w-full max-w-[380px] bg-white rounded-3xl border border-gray-200/90 shadow-sm p-7 space-y-6">
+            {/* Brand Logo */}
+            <div className="flex flex-col items-center gap-3">
+              <img
+                src="/Uno_logo.png"
+                alt="Uno Logo"
+                className="h-9 w-auto object-contain"
+              />
+            </div>
+
+            {/* Locked Owner Identity Card (Single-Account Daffi Admin) */}
+            <div className="flex items-center gap-3.5 p-3 rounded-2xl bg-gray-50/90 border border-gray-100">
+              <div className="w-11 h-11 rounded-full overflow-hidden shrink-0 ring-2 ring-blue-500/20 bg-gradient-to-br from-blue-500 to-blue-600 flex items-center justify-center text-white text-sm font-bold shadow-2xs">
+                {ownerAvatar ? (
+                  <img src={ownerAvatar} alt={ownerName} className="w-full h-full object-cover" />
+                ) : (
+                  ownerName.charAt(0).toUpperCase()
+                )}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <p className="text-sm font-bold text-gray-900 truncate">{ownerName}</p>
+                  <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.5 rounded-full shrink-0">
+                    <ShieldCheck className="w-3 h-3" />
+                    Admin
+                  </span>
+                </div>
+                <p className="text-[11px] text-gray-500 truncate mt-0.5">
+                  Personal Calendar · Single Account
+                </p>
+              </div>
+            </div>
+
+            {/* Title & Description */}
+            <div className="space-y-1 text-center">
+              <h1 className="text-lg font-bold text-gray-900 tracking-tight">
+                {isInitialSetup ? "Set Initial Password" : `Welcome back, ${ownerName}`}
+              </h1>
+              <p className="text-xs text-gray-500 leading-relaxed">
+                {isInitialSetup
+                  ? "Create your first-time admin password to protect and unlock your calendar."
+                  : "Enter your password to view and manage your schedule."}
+              </p>
+            </div>
+
+            {authError && (
+              <div className="p-3 text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0" />
+                <span>{authError}</span>
+              </div>
+            )}
+
+            {isInitialSetup ? (
+              <form onSubmit={handleSetupPasswordSubmit} className="space-y-4">
+                <div>
+                  <Label htmlFor="setup-password" className="text-xs font-semibold text-gray-700">
+                    Initial Password
+                  </Label>
+                  <div className="relative mt-1">
+                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                    <Input
+                      id="setup-password"
+                      type={showPassword ? "text" : "password"}
+                      required
+                      minLength={6}
+                      autoFocus
+                      placeholder="Minimum 6 characters"
+                      value={authForm.password}
+                      onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+                      className="pl-9 pr-9 text-xs rounded-xl h-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 cursor-pointer"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <Label htmlFor="setup-confirm-password" className="text-xs font-semibold text-gray-700">
+                    Confirm Password
+                  </Label>
+                  <div className="relative mt-1">
+                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                    <Input
+                      id="setup-confirm-password"
+                      type={showPassword ? "text" : "password"}
+                      required
+                      minLength={6}
+                      placeholder="Repeat initial password"
+                      value={authForm.confirmPassword}
+                      onChange={(e) => setAuthForm({ ...authForm, confirmPassword: e.target.value })}
+                      className="pl-9 text-xs rounded-xl h-9"
+                    />
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={authForm.remember30Days}
+                    onChange={(e) => setAuthForm({ ...authForm, remember30Days: e.target.checked })}
+                    className="rounded border-gray-300 text-blue-600 focus:ring-blue-500 w-4 h-4 cursor-pointer"
+                  />
+                  <span className="font-medium">Remember me for 30 days</span>
+                </label>
+
+                <Button
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full bg-blue-600 hover:bg-blue-700 text-white rounded-xl h-10 text-xs font-semibold shadow-sm shadow-blue-200 cursor-pointer"
+                >
+                  {authLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    "Set Password & Unlock"
+                  )}
+                </Button>
+              </form>
+            ) : (
+              <form onSubmit={handleLoginSubmit} className="space-y-4">
+                <div>
+                  <Label htmlFor="gate-password" className="text-xs font-semibold text-gray-700">
+                    Password
+                  </Label>
+                  <div className="relative mt-1">
+                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
+                    <Input
+                      id="gate-password"
+                      type={showPassword ? "text" : "password"}
+                      required
+                      autoFocus
+                      placeholder="Enter your password"
+                      value={authForm.password}
+                      onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
+                      className="pl-9 pr-9 text-xs rounded-xl h-9"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 cursor-pointer"
+                      aria-label={showPassword ? "Hide password" : "Show password"}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={authForm.remember30Days}
+                    onChange={(e) => setAuthForm({ ...authForm, remember30Days: e.target.checked })}
+                    className="rounded border-gray-300 text-blue-600 focus:ring-blue-500 w-4 h-4 cursor-pointer"
+                  />
+                  <span className="font-medium">Remember me for 30 days</span>
+                </label>
+
+                <Button
+                  type="submit"
+                  disabled={authLoading}
+                  className="w-full bg-blue-600 hover:bg-blue-700 text-white rounded-xl h-10 text-xs font-semibold shadow-sm shadow-blue-200 cursor-pointer"
+                >
+                  {authLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Unlock Calendar"}
+                </Button>
+              </form>
+            )}
+
+            <p className="text-[11px] text-gray-400 text-center pt-1 border-t border-gray-100">
+              Private workspace locked to <span className="font-semibold text-gray-600">{ownerName}</span>.
+            </p>
+          </div>
+        </div>
+      </>
+    )
+  }
+
   return (
     <>
-      <style
-        dangerouslySetInnerHTML={{
-          __html: `
-            html, body {
-              background-color: #ffffff !important;
-              background: #ffffff !important;
-            }
-            body > div:first-child, main {
-              background-color: #ffffff !important;
-              background: #ffffff !important;
-            }
-            [data-radix-dialog-overlay] {
-              background-color: rgba(0, 0, 0, 0.45) !important;
-              background: rgba(0, 0, 0, 0.45) !important;
-              backdrop-filter: blur(4px) !important;
-              -webkit-backdrop-filter: blur(4px) !important;
-              position: fixed !important;
-              inset: 0 !important;
-              z-index: 50 !important;
-            }
-          `,
-        }}
-      />
+      {whiteBgStyle}
       <div className="w-full bg-white text-gray-900 font-sans antialiased flex flex-col gap-4">
         <div className="w-full flex flex-col gap-4">
           {/* Top Header: Clean Uno_logo on left, Search, + Add weekly, and User profile on right */}
@@ -2709,12 +3390,12 @@ export default function NewCalendarPage() {
                       type="button"
                       onClick={() => {
                         setIsProfileDropdownOpen(false)
-                        openAuthModal("profile")
+                        openProfileModal()
                       }}
                       className="group relative w-10 h-10 rounded-full overflow-hidden bg-blue-100 shrink-0 flex items-center justify-center cursor-pointer ring-1 ring-gray-200 hover:ring-blue-500 transition-all shadow-2xs active:scale-95"
                       title="Click to change profile photo"
                     >
-                      {currentUser?.avatar ? (
+                      {currentUser.avatar ? (
                         <img src={currentUser.avatar} alt="Avatar" className="w-full h-full object-cover" />
                       ) : (
                         <User className="w-5 h-5 text-blue-600" />
@@ -2726,16 +3407,14 @@ export default function NewCalendarPage() {
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <p className="text-xs font-bold text-gray-900 truncate">
-                          {currentUser ? currentUser.name : "Guest User"}
+                          {currentUser.name}
                         </p>
-                        {currentUser && (
-                          <span className="text-[9px] font-semibold text-emerald-700 bg-emerald-100 px-1.5 py-0.2 rounded-full">
-                            30d
-                          </span>
-                        )}
+                        <span className="text-[9px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-1.5 py-0.2 rounded-full">
+                          Admin
+                        </span>
                       </div>
                       <p className="text-[11px] text-gray-500 truncate">
-                        {currentUser ? currentUser.email : "Not signed in"}
+                        {currentUser.email}
                       </p>
                     </div>
                   </div>
@@ -2797,60 +3476,44 @@ export default function NewCalendarPage() {
                     <p className="px-2.5 py-1 text-[10px] font-bold text-gray-400 uppercase tracking-wider">
                       Account
                     </p>
-                    {currentUser ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsProfileDropdownOpen(false)
-                            openAuthModal("profile")
-                          }}
-                          className="w-full flex items-center justify-between px-2.5 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer text-left"
-                        >
-                          <div className="flex items-center gap-2.5">
-                            <Camera className="w-3.5 h-3.5 text-blue-600" />
-                            <span>Change Photo</span>
-                          </div>
-                          <span className="text-[10px] text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded-full font-medium">
-                            Edit
-                          </span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsProfileDropdownOpen(false)
-                            openAuthModal("profile")
-                          }}
-                          className="w-full flex items-center gap-2.5 px-2.5 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer text-left"
-                        >
-                          <Settings className="w-3.5 h-3.5 text-gray-400" />
-                          <span>Profile & Password</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setIsProfileDropdownOpen(false)
-                            handleLogout()
-                          }}
-                          className="w-full flex items-center gap-2.5 px-2.5 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer text-left"
-                        >
-                          <LogOut className="w-3.5 h-3.5 text-rose-500" />
-                          <span>Sign Out</span>
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setIsProfileDropdownOpen(false)
-                          openAuthModal("login")
-                        }}
-                        className="w-full flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-xl shadow-xs transition-colors cursor-pointer"
-                      >
-                        <Lock className="w-3.5 h-3.5 text-white" />
-                        <span>Sign In / Register</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsProfileDropdownOpen(false)
+                        openProfileModal()
+                      }}
+                      className="w-full flex items-center justify-between px-2.5 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer text-left"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <Camera className="w-3.5 h-3.5 text-blue-600" />
+                        <span>Change Photo</span>
+                      </div>
+                      <span className="text-[10px] text-blue-600 bg-blue-50 px-1.5 py-0.5 rounded-full font-medium">
+                        Edit
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsProfileDropdownOpen(false)
+                        openProfileModal()
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 text-xs font-semibold text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer text-left"
+                    >
+                      <Settings className="w-3.5 h-3.5 text-gray-400" />
+                      <span>Profile & Password</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsProfileDropdownOpen(false)
+                        handleLogout()
+                      }}
+                      className="w-full flex items-center gap-2.5 px-2.5 py-2 text-xs font-semibold text-rose-600 hover:bg-rose-50 rounded-xl transition-colors cursor-pointer text-left"
+                    >
+                      <LogOut className="w-3.5 h-3.5 text-rose-500" />
+                      <span>Sign Out</span>
+                    </button>
                   </div>
                 </PopoverContent>
               </Popover>
@@ -2937,6 +3600,7 @@ export default function NewCalendarPage() {
                     return (
                       <div
                         key={idx}
+                        data-day-col-idx={idx}
                         className={`text-center py-1.5 px-1 rounded-xl text-xs font-semibold transition-all min-w-0 w-full overflow-hidden ${
                           isToday
                             ? "bg-blue-600 text-white shadow-sm shadow-blue-300"
@@ -2968,7 +3632,8 @@ export default function NewCalendarPage() {
                   const renderSingleDayTaskCard = (
                     task: Task,
                     isMultiInCell: boolean = false,
-                    spanCount: number = 1
+                    spanCount: number = 1,
+                    visualSlot?: string
                   ) => {
                     const statusHex =
                       statusOptions[task.status]?.hex ||
@@ -2980,19 +3645,19 @@ export default function NewCalendarPage() {
                         ? "#ec4899"
                         : undefined)
                     const theme = getCardTheme(task.status, statusHex)
-                    const isChelseaContent =
-                      task.start_date === "2026-09-22" &&
-                      task.title.toLowerCase().includes("chelsea content")
-                    const effectiveEndTime =
-                      (typeof window !== "undefined" &&
-                        localStorage.getItem(`uno_task_endtime_${task.id}`)) ||
-                      task.end_time ||
-                      (isChelseaContent ? "14:00" : task.start_time || "10:00")
+                    const verticalBounds = getVerticalResizeBounds(task, isMultiInCell, visualSlot, spanCount)
+                    const horizontalBounds = getHorizontalResizeBounds(
+                      task,
+                      verticalBounds.startSlot,
+                      verticalBounds.endSlot
+                    )
+                    const isActiveResizing =
+                      resizingTask?.taskId === task.id || horizontalResizingTask?.taskId === task.id
 
                     return (
                       <div
                         key={task.id}
-                        draggable={!resizingTask}
+                        draggable={!resizingTask && !horizontalResizingTask}
                         onDragStart={(e) => {
                           e.stopPropagation()
                           e.dataTransfer.setData("text/plain", task.id)
@@ -3021,7 +3686,7 @@ export default function NewCalendarPage() {
                         }}
                         className={`rounded-2xl px-3 py-2 border shadow-2xs hover:shadow-md transition-all duration-150 cursor-grab active:cursor-grabbing flex flex-col justify-between group/card overflow-hidden min-w-0 w-full relative ${
                           draggedTask?.id === task.id ? "opacity-40 scale-95" : ""
-                        } ${
+                        } ${isActiveResizing ? "ring-2 ring-blue-400/70 shadow-md" : ""} ${
                           spanCount > 1
                             ? "h-full min-h-[116px]"
                             : isMultiInCell
@@ -3116,19 +3781,48 @@ export default function NewCalendarPage() {
                           </Popover>
                         </div>
 
-                        {/* Invisible drag-to-resize handle at bottom edge of card */}
-                        <div
-                          className="absolute bottom-0 left-0 right-0 h-2.5 cursor-ns-resize z-30 select-none"
-                          onMouseDown={(e) => handleResizeStart(task, e)}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            e.preventDefault()
-                          }}
-                          onMouseUp={(e) => {
-                            e.stopPropagation()
-                            e.preventDefault()
-                          }}
-                        />
+                        {/* Bottom vertical resize handle: ONLY rendered when slot below is empty (or card can shrink up) */}
+                        {verticalBounds.canResize && (
+                          <div
+                            data-resize-handle="vertical"
+                            className="absolute bottom-0 left-0 right-2.5 h-2.5 cursor-ns-resize z-30 select-none"
+                            onMouseDown={(e) =>
+                              handleResizeStart(task, e, isMultiInCell, visualSlot, spanCount)
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                            onMouseUp={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                          />
+                        )}
+
+                        {/* Right-edge horizontal resize handle: drag right to convert into multi-day */}
+                        {horizontalBounds.canResize && (
+                          <div
+                            data-resize-handle="horizontal"
+                            className="absolute top-1.5 bottom-1.5 right-0 w-2.5 cursor-ew-resize z-30 select-none"
+                            onMouseDown={(e) =>
+                              handleHorizontalResizeStart(
+                                task,
+                                e,
+                                verticalBounds.startSlot,
+                                verticalBounds.endSlot
+                              )
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                            onMouseUp={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                          />
+                        )}
                       </div>
                     )
                   }
@@ -3148,6 +3842,20 @@ export default function NewCalendarPage() {
                         : undefined)
                     const theme = getCardTheme(item.task.status, statusHex)
                     const totalDays = getDaysDifference(item.task.start_date, item.task.end_date) + 1
+                    const verticalBounds = getVerticalResizeBounds(
+                      item.task,
+                      false,
+                      item.startTime,
+                      item.rowSpan
+                    )
+                    const horizontalBounds = getHorizontalResizeBounds(
+                      item.task,
+                      item.startTime,
+                      item.endTime
+                    )
+                    const isActiveResizing =
+                      resizingTask?.taskId === item.task.id ||
+                      horizontalResizingTask?.taskId === item.task.id
 
                     const resolveSelfDropCell = (e: React.DragEvent<HTMLDivElement>) => {
                       const rect = e.currentTarget.getBoundingClientRect()
@@ -3166,7 +3874,7 @@ export default function NewCalendarPage() {
                     return (
                       <div
                         key={`multi-${item.task.id}`}
-                        draggable={!resizingTask}
+                        draggable={!resizingTask && !horizontalResizingTask}
                         onDragStart={(e) => {
                           e.stopPropagation()
                           e.dataTransfer.setData("text/plain", item.task.id)
@@ -3234,7 +3942,7 @@ export default function NewCalendarPage() {
                             : "flex items-center justify-between gap-2 min-h-[58px] h-full"
                         } ${
                           draggedTask?.id === item.task.id ? "opacity-40 scale-[0.98]" : ""
-                        }`}
+                        } ${isActiveResizing ? "ring-2 ring-blue-400/70 shadow-md" : ""}`}
                       >
                         <div className="flex flex-col justify-center min-w-0 flex-1">
                           <h4
@@ -3325,19 +4033,43 @@ export default function NewCalendarPage() {
                           </Popover>
                         </div>
 
-                        {/* Invisible drag-to-resize handle at bottom edge of multi-day card */}
-                        <div
-                          className="absolute bottom-0 left-0 right-0 h-2.5 cursor-ns-resize z-30 select-none"
-                          onMouseDown={(e) => handleResizeStart(item.task, e)}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            e.preventDefault()
-                          }}
-                          onMouseUp={(e) => {
-                            e.stopPropagation()
-                            e.preventDefault()
-                          }}
-                        />
+                        {/* Bottom vertical resize handle: ONLY rendered when all slots below are empty (or card can shrink up) */}
+                        {verticalBounds.canResize && (
+                          <div
+                            data-resize-handle="vertical"
+                            className="absolute bottom-0 left-0 right-2.5 h-2.5 cursor-ns-resize z-30 select-none"
+                            onMouseDown={(e) =>
+                              handleResizeStart(item.task, e, false, item.startTime, item.rowSpan)
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                            onMouseUp={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                          />
+                        )}
+
+                        {/* Right-edge horizontal resize handle: drag right to add days or left to reduce days (e.g. 3 -> 2 -> 1) */}
+                        {horizontalBounds.canResize && (
+                          <div
+                            data-resize-handle="horizontal"
+                            className="absolute top-1.5 bottom-1.5 right-0 w-2.5 cursor-ew-resize z-30 select-none"
+                            onMouseDown={(e) =>
+                              handleHorizontalResizeStart(item.task, e, item.startTime, item.endTime)
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                            onMouseUp={(e) => {
+                              e.stopPropagation()
+                              e.preventDefault()
+                            }}
+                          />
+                        )}
                       </div>
                     )
                   }
@@ -3464,7 +4196,8 @@ export default function NewCalendarPage() {
                                       renderSingleDayTaskCard(
                                         task,
                                         cellTasks.length > 1,
-                                        masterSpanMap[task.id] || 1
+                                        masterSpanMap[task.id] || 1,
+                                        timeItem.slot
                                       )
                                     )}
                                   </>
@@ -4122,19 +4855,19 @@ export default function NewCalendarPage() {
           </DialogContent>
         </Dialog>
 
-        {/* Auth / Profile Modal (CRUD login with email & password, remember 30 days) */}
+        {/* Profile, Photo & Password Modal (Single-Account Daffi Admin) */}
         <Dialog open={isAuthModalOpen} onOpenChange={setIsAuthModalOpen}>
           <DialogContent className="sm:max-w-md bg-white border border-gray-100 rounded-3xl shadow-2xl p-6">
             <DialogHeader>
-              <DialogTitle className="text-lg font-bold text-gray-900">
-                {authModalMode === "login" && "Sign In"}
-                {authModalMode === "register" && "Create an Account"}
-                {authModalMode === "profile" && "Account Settings"}
+              <DialogTitle className="text-lg font-bold text-gray-900 flex items-center gap-2">
+                <span>Account Settings</span>
+                <span className="inline-flex items-center gap-0.5 text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded-full">
+                  <ShieldCheck className="w-3 h-3" />
+                  Admin
+                </span>
               </DialogTitle>
               <DialogDescription className="text-xs text-gray-500">
-                {authModalMode === "login" && "Enter your email and password to access your account"}
-                {authModalMode === "register" && "Fill in the details below to create your account"}
-                {authModalMode === "profile" && "Manage your name, email, password, and account"}
+                Update your profile photo, display name, email, or password.
               </DialogDescription>
             </DialogHeader>
 
@@ -4145,362 +4878,167 @@ export default function NewCalendarPage() {
               </div>
             )}
 
-            {authModalMode === "login" && (
-              <form onSubmit={handleLoginSubmit} className="space-y-4">
-                <div>
-                  <Label htmlFor="login-email" className="text-xs font-semibold text-gray-700">Email Address</Label>
-                  <div className="relative mt-1">
-                    <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
-                    <Input
-                      id="login-email"
-                      type="email"
-                      required
-                      placeholder="you@example.com"
-                      value={authForm.email}
-                      onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
-                      className="pl-9 text-xs rounded-xl"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <Label htmlFor="login-password" className="text-xs font-semibold text-gray-700">Password</Label>
-                  <div className="relative mt-1">
-                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
-                    <Input
-                      id="login-password"
-                      type={showPassword ? "text" : "password"}
-                      required
-                      placeholder="••••••••"
-                      value={authForm.password}
-                      onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
-                      className="pl-9 pr-9 text-xs rounded-xl"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 cursor-pointer"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
+            <form onSubmit={handleProfileSubmit} className="space-y-3.5">
+              {/* Profile Photo Section */}
+              <div className="p-3 bg-gradient-to-b from-gray-50 to-white rounded-2xl border border-gray-150 space-y-2.5">
                 <div className="flex items-center justify-between">
-                  <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={authForm.remember30Days}
-                      onChange={(e) => setAuthForm({ ...authForm, remember30Days: e.target.checked })}
-                      className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4 cursor-pointer"
-                    />
-                    <span className="font-medium">Remember me for 30 days</span>
-                  </label>
-                </div>
-
-                <div className="flex flex-col gap-2 pt-2">
-                  <Button
-                    type="submit"
-                    disabled={authLoading}
-                    className="w-full bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl py-2 text-xs font-semibold shadow-xs"
-                  >
-                    {authLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Sign In"}
-                  </Button>
+                  <Label className="text-xs font-bold text-gray-800">Profile Photo</Label>
                   <button
                     type="button"
-                    onClick={() => {
-                      setAuthError(null)
-                      setAuthModalMode("register")
-                    }}
-                    className="text-xs text-indigo-600 hover:underline text-center cursor-pointer mt-1"
+                    onClick={() => setShowAvatarUrlInput(!showAvatarUrlInput)}
+                    className="text-[11px] font-medium text-blue-600 hover:text-blue-700 hover:underline cursor-pointer"
                   >
-                    Don't have an account? Create one
+                    {showAvatarUrlInput ? "Hide URL input" : "Enter image URL"}
                   </button>
                 </div>
-              </form>
-            )}
 
-            {authModalMode === "register" && (
-              <form onSubmit={handleRegisterSubmit} className="space-y-3">
-                <div>
-                  <Label htmlFor="reg-name" className="text-xs font-semibold text-gray-700">Full Name</Label>
-                  <div className="relative mt-1">
-                    <User className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
-                    <Input
-                      id="reg-name"
-                      type="text"
-                      required
-                      placeholder="Your Name"
-                      value={authForm.name}
-                      onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
-                      className="pl-9 text-xs rounded-xl"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <Label htmlFor="reg-email" className="text-xs font-semibold text-gray-700">Email Address</Label>
-                  <div className="relative mt-1">
-                    <Mail className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
-                    <Input
-                      id="reg-email"
-                      type="email"
-                      required
-                      placeholder="you@example.com"
-                      value={authForm.email}
-                      onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
-                      className="pl-9 text-xs rounded-xl"
-                    />
-                  </div>
-                </div>
-
-                <div>
-                  <Label htmlFor="reg-password" className="text-xs font-semibold text-gray-700">Password</Label>
-                  <div className="relative mt-1">
-                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
-                    <Input
-                      id="reg-password"
-                      type={showPassword ? "text" : "password"}
-                      required
-                      placeholder="At least 6 characters"
-                      value={authForm.password}
-                      onChange={(e) => setAuthForm({ ...authForm, password: e.target.value })}
-                      className="pl-9 pr-9 text-xs rounded-xl"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="absolute right-3 top-2.5 text-gray-400 hover:text-gray-600 cursor-pointer"
-                    >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <Label htmlFor="reg-confirm" className="text-xs font-semibold text-gray-700">Confirm Password</Label>
-                  <div className="relative mt-1">
-                    <Lock className="w-4 h-4 text-gray-400 absolute left-3 top-2.5 pointer-events-none" />
-                    <Input
-                      id="reg-confirm"
-                      type={showPassword ? "text" : "password"}
-                      required
-                      placeholder="Repeat password"
-                      value={authForm.confirmPassword}
-                      onChange={(e) => setAuthForm({ ...authForm, confirmPassword: e.target.value })}
-                      className="pl-9 text-xs rounded-xl"
-                    />
-                  </div>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <label className="flex items-center gap-2 text-xs text-gray-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={authForm.remember30Days}
-                      onChange={(e) => setAuthForm({ ...authForm, remember30Days: e.target.checked })}
-                      className="rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 w-4 h-4 cursor-pointer"
-                    />
-                    <span className="font-medium">Remember me for 30 days</span>
-                  </label>
-                </div>
-
-                <div className="flex flex-col gap-2 pt-2">
-                  <Button
-                    type="submit"
-                    disabled={authLoading}
-                    className="w-full bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl py-2 text-xs font-semibold shadow-xs"
-                  >
-                    {authLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Create Account"}
-                  </Button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setAuthError(null)
-                      setAuthModalMode("login")
-                    }}
-                    className="text-xs text-indigo-600 hover:underline text-center cursor-pointer mt-1"
-                  >
-                    Already have an account? Sign In
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {authModalMode === "profile" && (
-              <form onSubmit={handleProfileSubmit} className="space-y-3.5">
-                {/* Profile Photo Section */}
-                <div className="p-3 bg-gradient-to-b from-gray-50 to-white rounded-2xl border border-gray-150 space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <Label className="text-xs font-bold text-gray-800">Profile Photo</Label>
-                    <button
-                      type="button"
-                      onClick={() => setShowAvatarUrlInput(!showAvatarUrlInput)}
-                      className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 hover:underline cursor-pointer"
-                    >
-                      {showAvatarUrlInput ? "Hide URL input" : "Enter image URL"}
-                    </button>
+                <div className="flex items-center gap-3.5">
+                  {/* Live Preview */}
+                  <div className="relative group w-14 h-14 rounded-full overflow-hidden border-2 border-blue-200 bg-blue-50 shrink-0 shadow-inner flex items-center justify-center">
+                    {authForm.avatar ? (
+                      <img
+                        src={authForm.avatar}
+                        alt="Avatar preview"
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full bg-gradient-to-br from-blue-500 to-blue-600 flex items-center justify-center text-white text-base font-bold">
+                        {authForm.name ? authForm.name.charAt(0).toUpperCase() : <User className="w-6 h-6" />}
+                      </div>
+                    )}
+                    {isUploadingPhoto && (
+                      <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
+                        <Loader2 className="w-4 h-4 text-white animate-spin" />
+                      </div>
+                    )}
                   </div>
 
-                  <div className="flex items-center gap-3.5">
-                    {/* Live Preview */}
-                    <div className="relative group w-14 h-14 rounded-full overflow-hidden border-2 border-indigo-200 bg-indigo-50 shrink-0 shadow-inner flex items-center justify-center">
-                      {authForm.avatar ? (
-                        <img
-                          src={authForm.avatar}
-                          alt="Avatar preview"
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <div className="w-full h-full bg-gradient-to-br from-indigo-500 to-purple-600 flex items-center justify-center text-white text-base font-bold">
-                          {authForm.name ? authForm.name.charAt(0).toUpperCase() : <User className="w-6 h-6" />}
-                        </div>
-                      )}
-                      {isUploadingPhoto && (
-                        <div className="absolute inset-0 bg-black/60 flex items-center justify-center">
-                          <Loader2 className="w-4 h-4 text-white animate-spin" />
-                        </div>
-                      )}
-                    </div>
+                  {/* Upload / Remove Actions */}
+                  <div className="flex-1 space-y-1">
+                    <div className="flex items-center gap-2">
+                      <input
+                        ref={avatarFileInputRef}
+                        type="file"
+                        accept="image/*"
+                        onChange={handleAvatarFileChange}
+                        className="hidden"
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => avatarFileInputRef.current?.click()}
+                        disabled={isUploadingPhoto}
+                        className="h-7.5 px-2.5 rounded-xl text-xs gap-1.5 font-semibold border-gray-200 hover:bg-gray-100 hover:border-gray-300 text-gray-700 cursor-pointer shadow-2xs"
+                      >
+                        <Camera className="w-3.5 h-3.5 text-blue-600" />
+                        <span>{isUploadingPhoto ? "Processing..." : "Upload Photo"}</span>
+                      </Button>
 
-                    {/* Upload / Remove Actions */}
-                    <div className="flex-1 space-y-1">
-                      <div className="flex items-center gap-2">
-                        <input
-                          ref={avatarFileInputRef}
-                          type="file"
-                          accept="image/*"
-                          onChange={handleAvatarFileChange}
-                          className="hidden"
-                        />
+                      {authForm.avatar && (
                         <Button
                           type="button"
-                          variant="outline"
+                          variant="ghost"
                           size="sm"
-                          onClick={() => avatarFileInputRef.current?.click()}
-                          disabled={isUploadingPhoto}
-                          className="h-7.5 px-2.5 rounded-xl text-xs gap-1.5 font-semibold border-gray-200 hover:bg-gray-100 hover:border-gray-300 text-gray-700 cursor-pointer shadow-2xs"
+                          onClick={() => setAuthForm((prev) => ({ ...prev, avatar: "" }))}
+                          className="h-7.5 px-2 rounded-xl text-xs text-rose-600 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
+                          title="Remove Photo"
                         >
-                          <Camera className="w-3.5 h-3.5 text-indigo-600" />
-                          <span>{isUploadingPhoto ? "Processing..." : "Upload Photo"}</span>
+                          <Trash2 className="w-3.5 h-3.5 mr-1" />
+                          Remove
                         </Button>
-
-                        {authForm.avatar && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() => setAuthForm((prev) => ({ ...prev, avatar: "" }))}
-                            className="h-7.5 px-2 rounded-xl text-xs text-rose-600 hover:bg-rose-50 hover:text-rose-700 cursor-pointer"
-                            title="Remove Photo"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 mr-1" />
-                            Remove
-                          </Button>
-                        )}
-                      </div>
-                      <p className="text-[10px] text-gray-400">
-                        Upload any image (JPG, PNG, WEBP). Automatically cropped & optimized.
-                      </p>
+                      )}
                     </div>
-                  </div>
-
-                  {/* Optional Image URL Input */}
-                  {showAvatarUrlInput && (
-                    <div className="pt-1.5 animate-in fade-in-50 duration-150">
-                      <Input
-                        type="url"
-                        placeholder="https://example.com/avatar.jpg"
-                        value={authForm.avatar.startsWith("data:") ? "" : authForm.avatar}
-                        onChange={(e) => setAuthForm({ ...authForm, avatar: e.target.value })}
-                        className="text-xs rounded-xl h-8"
-                      />
-                    </div>
-                  )}
-                </div>
-
-                <div>
-                  <Label htmlFor="prof-name" className="text-xs font-semibold text-gray-700">Display Name</Label>
-                  <Input
-                    id="prof-name"
-                    type="text"
-                    required
-                    value={authForm.name}
-                    onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
-                    className="text-xs rounded-xl mt-1"
-                  />
-                </div>
-
-                <div>
-                  <Label htmlFor="prof-email" className="text-xs font-semibold text-gray-700">Email Address</Label>
-                  <Input
-                    id="prof-email"
-                    type="email"
-                    required
-                    value={authForm.email}
-                    onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
-                    className="text-xs rounded-xl mt-1"
-                  />
-                </div>
-
-                <div className="pt-2 border-t border-gray-100">
-                  <p className="text-[11px] font-bold text-gray-600 mb-2">Change Password (optional)</p>
-                  <div className="space-y-2">
-                    <div>
-                      <Label htmlFor="prof-cur-pw" className="text-[11px] text-gray-500">Current Password</Label>
-                      <Input
-                        id="prof-cur-pw"
-                        type="password"
-                        placeholder="Current password"
-                        value={authForm.currentPassword}
-                        onChange={(e) => setAuthForm({ ...authForm, currentPassword: e.target.value })}
-                        className="text-xs rounded-xl mt-0.5"
-                      />
-                    </div>
-                    <div>
-                      <Label htmlFor="prof-new-pw" className="text-[11px] text-gray-500">New Password</Label>
-                      <Input
-                        id="prof-new-pw"
-                        type="password"
-                        placeholder="New password (min 6 chars)"
-                        value={authForm.newPassword}
-                        onChange={(e) => setAuthForm({ ...authForm, newPassword: e.target.value })}
-                        className="text-xs rounded-xl mt-0.5"
-                      />
-                    </div>
+                    <p className="text-[10px] text-gray-400">
+                      Upload any image (JPG, PNG, WEBP). Automatically cropped & optimized.
+                    </p>
                   </div>
                 </div>
 
-                <div className="flex gap-2 pt-3">
-                  <Button
-                    type="submit"
-                    disabled={authLoading}
-                    className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl py-2 text-xs font-semibold shadow-xs"
-                  >
-                    {authLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Save Changes"}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    onClick={() => setIsAuthModalOpen(false)}
-                    className="rounded-xl text-xs"
-                  >
-                    Cancel
-                  </Button>
-                </div>
+                {/* Optional Image URL Input */}
+                {showAvatarUrlInput && (
+                  <div className="pt-1.5 animate-in fade-in-50 duration-150">
+                    <Input
+                      type="url"
+                      placeholder="https://example.com/avatar.jpg"
+                      value={authForm.avatar.startsWith("data:") ? "" : authForm.avatar}
+                      onChange={(e) => setAuthForm({ ...authForm, avatar: e.target.value })}
+                      className="text-xs rounded-xl h-8"
+                    />
+                  </div>
+                )}
+              </div>
 
-                <div className="pt-3 border-t border-gray-100 flex items-center justify-between">
-                  <span className="text-[11px] text-gray-400">Permanently remove account</span>
-                  <button
-                    type="button"
-                    onClick={handleDeleteAccount}
-                    className="text-[11px] font-bold text-rose-600 hover:text-rose-700 hover:underline cursor-pointer"
-                  >
-                    Delete Account
-                  </button>
+              <div>
+                <Label htmlFor="prof-name" className="text-xs font-semibold text-gray-700">Display Name</Label>
+                <Input
+                  id="prof-name"
+                  type="text"
+                  required
+                  value={authForm.name}
+                  onChange={(e) => setAuthForm({ ...authForm, name: e.target.value })}
+                  className="text-xs rounded-xl mt-1"
+                />
+              </div>
+
+              <div>
+                <Label htmlFor="prof-email" className="text-xs font-semibold text-gray-700">Email Address</Label>
+                <Input
+                  id="prof-email"
+                  type="email"
+                  required
+                  value={authForm.email}
+                  onChange={(e) => setAuthForm({ ...authForm, email: e.target.value })}
+                  className="text-xs rounded-xl mt-1"
+                />
+              </div>
+
+              <div className="pt-2 border-t border-gray-100">
+                <p className="text-[11px] font-bold text-gray-600 mb-2">Change Password (optional)</p>
+                <div className="space-y-2">
+                  <div>
+                    <Label htmlFor="prof-cur-pw" className="text-[11px] text-gray-500">Current Password</Label>
+                    <Input
+                      id="prof-cur-pw"
+                      type="password"
+                      placeholder="Current password"
+                      value={authForm.currentPassword}
+                      onChange={(e) => setAuthForm({ ...authForm, currentPassword: e.target.value })}
+                      className="text-xs rounded-xl mt-0.5"
+                    />
+                  </div>
+                  <div>
+                    <Label htmlFor="prof-new-pw" className="text-[11px] text-gray-500">New Password</Label>
+                    <Input
+                      id="prof-new-pw"
+                      type="password"
+                      placeholder="New password (min 6 chars)"
+                      value={authForm.newPassword}
+                      onChange={(e) => setAuthForm({ ...authForm, newPassword: e.target.value })}
+                      className="text-xs rounded-xl mt-0.5"
+                    />
+                  </div>
                 </div>
-              </form>
-            )}
+              </div>
+
+              <div className="flex gap-2 pt-3">
+                <Button
+                  type="submit"
+                  disabled={authLoading}
+                  className="flex-1 bg-blue-600 hover:bg-blue-700 text-white rounded-xl py-2 text-xs font-semibold shadow-xs cursor-pointer"
+                >
+                  {authLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : "Save Changes"}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setIsAuthModalOpen(false)}
+                  className="rounded-xl text-xs cursor-pointer"
+                >
+                  Cancel
+                </Button>
+              </div>
+            </form>
           </DialogContent>
         </Dialog>
       </div>

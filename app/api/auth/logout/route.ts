@@ -1,13 +1,15 @@
 import { NextRequest, NextResponse } from "next/server"
-import { revokeSession } from "@/lib/auth"
+import { extractTokenFromRequest, revokeSession, clearSessionCookie } from "@/lib/auth"
 
 export async function POST(req: NextRequest) {
   try {
-    const authHeader = req.headers.get("authorization")
-    if (authHeader && authHeader.startsWith("Bearer ")) {
-      revokeSession(authHeader.slice(7))
+    const token = extractTokenFromRequest(req)
+    if (token) {
+      await revokeSession(token)
     }
-    return NextResponse.json({ success: true })
+    const res = NextResponse.json({ success: true })
+    clearSessionCookie(res)
+    return res
   } catch (err: any) {
     return NextResponse.json({ error: err?.message || "Internal server error" }, { status: 500 })
   }
