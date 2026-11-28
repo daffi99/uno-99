@@ -718,6 +718,8 @@ export default function NewCalendarPage() {
 
   // Drag and drop state
   const [draggedTask, setDraggedTask] = useState<Task | null>(null)
+  const draggedTaskRef = useRef<Task | null>(null)
+  const dragGrabColOffsetRef = useRef<number>(0)
   const [dropTarget, setDropTarget] = useState<string | null>(null)
   const [isSyncingTimes, setIsSyncingTimes] = useState(false)
   const [openPopovers, setOpenPopovers] = useState<{ [key: string]: boolean }>({})
@@ -861,12 +863,30 @@ export default function NewCalendarPage() {
 
       if (data.tasks) {
         const hydrated = data.tasks.map((task: Task) => {
-          const localStart = typeof window !== "undefined" ? localStorage.getItem(`uno_task_starttime_${task.id}`) : null
-          const localEnd = typeof window !== "undefined" ? localStorage.getItem(`uno_task_endtime_${task.id}`) : null
+          const dbStart = task.start_time
+            ? task.start_time === "12:00"
+              ? "13:00"
+              : task.start_time
+            : null
+          const localStart =
+            typeof window !== "undefined" ? localStorage.getItem(`uno_task_starttime_${task.id}`) : null
+          const localEnd =
+            typeof window !== "undefined" ? localStorage.getItem(`uno_task_endtime_${task.id}`) : null
+
+          // Only trust localStorage end_time when its paired start_time matches DB start_time
+          // (prevents stale localStorage end_time from fabricating a phantom multi-slot span!)
+          let validLocalEnd: string | undefined = undefined
+          if (localEnd && (!dbStart || !localStart || localStart === dbStart)) {
+            validLocalEnd = localEnd
+          } else if (typeof window !== "undefined" && dbStart && localStart && localStart !== dbStart) {
+            localStorage.setItem(`uno_task_starttime_${task.id}`, dbStart)
+            localStorage.setItem(`uno_task_endtime_${task.id}`, task.end_time || dbStart)
+          }
+
           return {
             ...task,
-            start_time: task.start_time || localStart || undefined,
-            end_time: task.end_time || localEnd || undefined,
+            start_time: dbStart || localStart || undefined,
+            end_time: task.end_time || validLocalEnd || undefined,
           }
         })
         lastAutoSyncedSigRef.current = ""
@@ -963,8 +983,12 @@ export default function NewCalendarPage() {
     const fromProp = clampEnd(t.end_time)
     if (fromProp) return fromProp
     if (typeof window !== "undefined") {
-      const fromStorage = clampEnd(localStorage.getItem(`uno_task_endtime_${t.id}`))
-      if (fromStorage) return fromStorage
+      const localStart = localStorage.getItem(`uno_task_starttime_${t.id}`)
+      // Guard against stale localStorage end_time belonging to a different start_time
+      if (!localStart || localStart === start) {
+        const fromStorage = clampEnd(localStorage.getItem(`uno_task_endtime_${t.id}`))
+        if (fromStorage) return fromStorage
+      }
     }
     if (t.start_date === "2026-09-22" && t.title.toLowerCase().includes("chelsea content")) {
       return "14:00"
@@ -1077,6 +1101,7 @@ export default function NewCalendarPage() {
     if (aboveSingle) return aboveSingle
 
     // Priority 3: All non-multiday slots on this day already have cards -> stack in nearest non-multiday, non-slave slot
+    // (Never place in a slave slot, because slave slots are covered by their master card's rowSpan!)
     const orderedAll = [...belowIndices, ...aboveIndices]
     for (const idx of orderedAll) {
       const s = ALL_SLOTS[idx]
@@ -1085,12 +1110,10 @@ export default function NewCalendarPage() {
         return { start_time: s, end_time: s, occupied: [s] }
       }
     }
-    for (const idx of orderedAll) {
-      const s = ALL_SLOTS[idx]
-      const k = `${dateStr}_${s}`
-      if (!multiOccupiedSet.has(k)) {
-        return { start_time: s, end_time: s, occupied: [s] }
-      }
+    // Check original slot itself if it is non-multiday & non-slave (e.g. only its 2nd spanned slot was hit)
+    const origKey = `${dateStr}_${ALL_SLOTS[origIdx]}`
+    if (!multiOccupiedSet.has(origKey) && !singleSlaveSet.has(origKey)) {
+      return { start_time: ALL_SLOTS[origIdx], end_time: ALL_SLOTS[origIdx], occupied: [ALL_SLOTS[origIdx]] }
     }
     return null
   }
@@ -1099,7 +1122,7 @@ export default function NewCalendarPage() {
   const computeSingleDayShiftsForDates = (
     taskList: Task[],
     targetDates: string[]
-  ): Array<{ id: string; start_time: string; end_time: string }> => {
+  ): { shifts: Array<{ id: string; start_time: string; end_time: string }>; unplaceableCount: number } => {
     const multiOccupiedSet = new Set<string>()
     taskList.forEach((t) => {
       if (t.start_date === t.end_date) return
@@ -1111,6 +1134,7 @@ export default function NewCalendarPage() {
     })
 
     const shifts: Array<{ id: string; start_time: string; end_time: string }> = []
+    let unplaceableCount = 0
     const uniqueDates = Array.from(new Set(targetDates))
 
     uniqueDates.forEach((dateStr) => {
@@ -1121,12 +1145,20 @@ export default function NewCalendarPage() {
       const singleSlaves = new Set<string>()
       const colliding: Array<{ task: Task; origStart: string; desiredSpan: number }> = []
 
-      daySingles.forEach((t) => {
-        const effStart = getEffectiveTaskStartTime(t)
-        const effEnd = getEffectiveTaskEndTime(t)
-        const occupied = getTaskOccupiedSlots(effStart, effEnd)
+      // Process multi-slot single-day tasks FIRST so slave cells are always known before 1-slot tasks
+      const prepared = daySingles
+        .map((t) => {
+          const effStart = getEffectiveTaskStartTime(t)
+          const effEnd = getEffectiveTaskEndTime(t)
+          const occupied = getTaskOccupiedSlots(effStart, effEnd)
+          return { task: t, effStart, occupied }
+        })
+        .sort((a, b) => b.occupied.length - a.occupied.length)
+
+      prepared.forEach(({ task: t, effStart, occupied }) => {
         const hitsMulti = occupied.some((s) => multiOccupiedSet.has(`${dateStr}_${s}`))
-        if (hitsMulti) {
+        const hitsSlave = occupied.some((s) => singleSlaves.has(`${dateStr}_${s}`))
+        if (hitsMulti || hitsSlave) {
           colliding.push({ task: t, origStart: effStart, desiredSpan: occupied.length })
         } else {
           occupied.forEach((s, idx) => {
@@ -1158,32 +1190,40 @@ export default function NewCalendarPage() {
             if (idx > 0) singleSlaves.add(`${dateStr}_${s}`)
           })
           shifts.push({ id: t.id, start_time: found.start_time, end_time: found.end_time })
+        } else {
+          unplaceableCount++
         }
       })
     })
 
-    return shifts
+    return { shifts, unplaceableCount }
   }
 
   // Persist shifted task times to localStorage & Supabase so DB always matches UI
   const persistTaskTimeShifts = async (
     shifts: Array<{ id: string; start_time: string; end_time: string }>
-  ) => {
-    if (shifts.length === 0) return
-    if (typeof window !== "undefined") {
-      shifts.forEach((s) => {
-        localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
-        localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
-      })
-    }
+  ): Promise<boolean> => {
+    if (shifts.length === 0) return true
     try {
-      await fetch("/api/tasks/sync-times", {
+      const res = await fetch("/api/tasks/sync-times", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ updates: shifts }),
       })
+      if (!res.ok) {
+        console.error("Failed to sync shifted task times to DB: HTTP", res.status)
+        return false
+      }
+      if (typeof window !== "undefined") {
+        shifts.forEach((s) => {
+          localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
+          localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
+        })
+      }
+      return true
     } catch (err) {
       console.error("Failed to sync shifted task times to DB:", err)
+      return false
     }
   }
 
@@ -1354,7 +1394,10 @@ export default function NewCalendarPage() {
         return { start: "10:00", end: "10:00", explicit: false }
       }
 
-      // Pass 1: Place all non-colliding timed single-day tasks first
+      // Pass 1: Place all non-colliding timed single-day tasks first.
+      // Process multi-slot tasks (span > 1) BEFORE 1-slot tasks so daySlaves is complete
+      // and NO single-day card can ever be hidden behind a slave cell!
+      const preparedTimed: Array<{ task: Task; occupied: string[] }> = []
       dayTasks.forEach((t) => {
         const resolved = resolveExplicitSlot(t)
         if (!resolved.explicit) {
@@ -1362,10 +1405,14 @@ export default function NewCalendarPage() {
           else untimedActive.push(t)
           return
         }
+        preparedTimed.push({ task: t, occupied: getTaskOccupiedSlots(resolved.start, resolved.end) })
+      })
 
-        const occupied = getTaskOccupiedSlots(resolved.start, resolved.end)
+      preparedTimed.sort((a, b) => b.occupied.length - a.occupied.length)
+
+      preparedTimed.forEach(({ task: t, occupied }) => {
         const hitsMulti = occupied.some((s) => multiOccupied.has(`${dateStr}_${s}`))
-        const hitsSlave = daySlaves.has(`${dateStr}_${occupied[0]}`)
+        const hitsSlave = occupied.some((s) => daySlaves.has(`${dateStr}_${s}`))
 
         if (hitsMulti || hitsSlave) {
           collidingTimed.push({ task: t, origStart: occupied[0], desiredSpan: occupied.length })
@@ -1534,10 +1581,11 @@ export default function NewCalendarPage() {
   // Compute drop target placement & check collision against existing multi-day tasks
   const getDropPlacement = (task: Task, targetDateStr: string, targetTimeSlot: string) => {
     const isMultiDay = task.start_date !== task.end_date
-    const newStartDate = targetDateStr
+    const grabOffset = isMultiDay ? dragGrabColOffsetRef.current : 0
+    const newStartDate = isMultiDay && grabOffset !== 0 ? addDays(targetDateStr, -grabOffset) : targetDateStr
     const newEndDate = isMultiDay
-      ? addDays(targetDateStr, getDaysDifference(task.start_date, task.end_date))
-      : targetDateStr
+      ? addDays(newStartDate, getDaysDifference(task.start_date, task.end_date))
+      : newStartDate
 
     const origStart = getEffectiveTaskStartTime(task)
     const origEnd = getEffectiveTaskEndTime(task)
@@ -1584,8 +1632,9 @@ export default function NewCalendarPage() {
 
   // Drag and drop drop handler
   const handleDropTask = async (targetDateStr: string, targetTimeSlot: string) => {
-    if (!draggedTask) return
-    const task = draggedTask
+    const task = draggedTaskRef.current || draggedTask
+    if (!task) return
+    draggedTaskRef.current = null
     setDraggedTask(null)
     setDropTarget(null)
 
@@ -1599,6 +1648,7 @@ export default function NewCalendarPage() {
       origEnd,
       collidingMulti,
     } = getDropPlacement(task, targetDateStr, targetTimeSlot)
+    dragGrabColOffsetRef.current = 0
 
     // Existing multi-day card cannot be displaced or overlapped
     if (collidingMulti) {
@@ -1622,6 +1672,7 @@ export default function NewCalendarPage() {
       return
     }
 
+    const prevTasks = tasks
     const updatedTask: Task = {
       ...task,
       start_date: newStartDate,
@@ -1633,20 +1684,55 @@ export default function NewCalendarPage() {
     const nextTasks = tasks.map((t) => (t.id === task.id ? updatedTask : t))
 
     // If a multi-day task moved, shift any colliding single-day cards across all its days and sync them to DB
-    const shifts = isMultiDay
+    const { shifts, unplaceableCount } = isMultiDay
       ? computeSingleDayShiftsForDates(nextTasks, getDateRangeStrings(newStartDate, newEndDate))
-      : []
+      : { shifts: [], unplaceableCount: 0 }
+
+    // Safety guard: never drop a multi-day card if doing so would leave a single-day card with 0 available slots
+    if (unplaceableCount > 0) {
+      showNotification(
+        "Semua slot waktu pada salah satu hari sudah penuh oleh card multi-day lain sehingga card single-day tidak dapat digeser.",
+        "Slot Penuh",
+        "warning"
+      )
+      return
+    }
 
     const shiftMap = new Map(shifts.map((s) => [s.id, s]))
 
-    // Update localStorage immediately so effective time helpers reflect new positions
+    // Snapshot previous localStorage entries so we can cleanly roll back on API failure
+    const prevStorage = new Map<string, { start: string | null; end: string | null }>()
     if (typeof window !== "undefined") {
+      const affectedIds = [task.id, ...shifts.map((s) => s.id)]
+      affectedIds.forEach((id) => {
+        prevStorage.set(id, {
+          start: localStorage.getItem(`uno_task_starttime_${id}`),
+          end: localStorage.getItem(`uno_task_endtime_${id}`),
+        })
+      })
       localStorage.setItem(`uno_task_starttime_${task.id}`, newStartTime)
       localStorage.setItem(`uno_task_endtime_${task.id}`, newEndTime)
       shifts.forEach((s) => {
         localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
         localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
       })
+    }
+
+    const rollbackDrop = () => {
+      if (typeof window !== "undefined") {
+        prevStorage.forEach((vals, id) => {
+          if (vals.start !== null) localStorage.setItem(`uno_task_starttime_${id}`, vals.start)
+          else localStorage.removeItem(`uno_task_starttime_${id}`)
+          if (vals.end !== null) localStorage.setItem(`uno_task_endtime_${id}`, vals.end)
+          else localStorage.removeItem(`uno_task_endtime_${id}`)
+        })
+      }
+      setTasks(prevTasks)
+      showNotification(
+        "Gagal menyimpan posisi card ke server. Perubahan dibatalkan agar data tetap sinkron.",
+        "Gagal Menyimpan",
+        "error"
+      )
     }
 
     lastAutoSyncedSigRef.current = ""
@@ -1677,16 +1763,18 @@ export default function NewCalendarPage() {
         }),
       })
 
-      const [response] = await Promise.all([
+      const [response, shiftsOk] = await Promise.all([
         saveMovedPromise,
-        shifts.length > 0 ? persistTaskTimeShifts(shifts) : Promise.resolve(),
+        shifts.length > 0 ? persistTaskTimeShifts(shifts) : Promise.resolve(true),
       ])
 
-      if (!response.ok) {
+      if (!response.ok || !shiftsOk) {
         console.error("Failed to update task position on server")
+        rollbackDrop()
       }
     } catch (err) {
       console.error("Error saving task drop position:", err)
+      rollbackDrop()
     }
   }
 
@@ -1850,26 +1938,58 @@ export default function NewCalendarPage() {
       }, 200)
 
       if (currentEndSlot && currentEndSlot !== initialEndSlot) {
+        const prevTasks = tasks
         const resizedTask = tasks.find((t) => t.id === taskId)
         const nextTasks = tasks.map((t) => (t.id === taskId ? { ...t, end_time: currentEndSlot } : t))
 
         // If a multi-day card expanded vertically, shift any newly covered single-day cards and sync to DB
-        const shifts =
+        const { shifts, unplaceableCount } =
           resizedTask && resizedTask.start_date !== resizedTask.end_date
             ? computeSingleDayShiftsForDates(
                 nextTasks,
                 getDateRangeStrings(resizedTask.start_date, resizedTask.end_date)
               )
-            : []
+            : { shifts: [], unplaceableCount: 0 }
+
+        if (unplaceableCount > 0) {
+          showNotification(
+            "Tidak dapat memperluas durasi karena seluruh slot pada hari tersebut sudah penuh.",
+            "Slot Penuh",
+            "warning"
+          )
+          return
+        }
 
         const shiftMap = new Map(shifts.map((s) => [s.id, s]))
 
+        const prevStorage = new Map<string, { start: string | null; end: string | null }>()
+        const effStart = resizedTask ? getEffectiveTaskStartTime(resizedTask) : undefined
         if (typeof window !== "undefined") {
+          const affectedIds = [taskId, ...shifts.map((s) => s.id)]
+          affectedIds.forEach((id) => {
+            prevStorage.set(id, {
+              start: localStorage.getItem(`uno_task_starttime_${id}`),
+              end: localStorage.getItem(`uno_task_endtime_${id}`),
+            })
+          })
+          if (effStart) localStorage.setItem(`uno_task_starttime_${taskId}`, effStart)
           localStorage.setItem(`uno_task_endtime_${taskId}`, currentEndSlot)
           shifts.forEach((s) => {
             localStorage.setItem(`uno_task_starttime_${s.id}`, s.start_time)
             localStorage.setItem(`uno_task_endtime_${s.id}`, s.end_time)
           })
+        }
+
+        const rollbackResize = () => {
+          if (typeof window !== "undefined") {
+            prevStorage.forEach((vals, id) => {
+              if (vals.start !== null) localStorage.setItem(`uno_task_starttime_${id}`, vals.start)
+              else localStorage.removeItem(`uno_task_starttime_${id}`)
+              if (vals.end !== null) localStorage.setItem(`uno_task_endtime_${id}`, vals.end)
+              else localStorage.removeItem(`uno_task_endtime_${id}`)
+            })
+          }
+          setTasks(prevTasks)
         }
 
         lastAutoSyncedSigRef.current = ""
@@ -1880,9 +2000,8 @@ export default function NewCalendarPage() {
           })
         )
 
-        const effStart = resizedTask ? getEffectiveTaskStartTime(resizedTask) : undefined
         try {
-          await Promise.all([
+          const [res, shiftsOk] = await Promise.all([
             fetch(`/api/tasks/${taskId}`, {
               method: "PUT",
               headers: { "Content-Type": "application/json" },
@@ -1891,11 +2010,16 @@ export default function NewCalendarPage() {
                 end_time: currentEndSlot,
               }),
             }),
-            shifts.length > 0 ? persistTaskTimeShifts(shifts) : Promise.resolve(),
+            shifts.length > 0 ? persistTaskTimeShifts(shifts) : Promise.resolve(true),
           ])
+          if (!res.ok || !shiftsOk) {
+            console.error("Error saving task resize on server")
+            rollbackResize()
+          }
           // No popup notification on resize per user request
         } catch (err) {
           console.error("Error saving task resize:", err)
+          rollbackResize()
         }
       }
     }
@@ -2015,9 +2139,9 @@ export default function NewCalendarPage() {
         const createdTask: Task = { ...data.task, start_time: finalStart, end_time: finalEnd }
         const nextTasks = [...tasks, createdTask]
 
-        const shifts = isMulti
+        const { shifts } = isMulti
           ? computeSingleDayShiftsForDates(nextTasks, getDateRangeStrings(startDate, endDate))
-          : []
+          : { shifts: [] }
         const shiftMap = new Map(shifts.map((s) => [s.id, s]))
 
         if (typeof window !== "undefined" && createdTask.id) {
@@ -2114,9 +2238,9 @@ export default function NewCalendarPage() {
         }
         const nextTasks = tasks.map((t) => (t.id === editingTask.id ? updatedTask : t))
 
-        const shifts = isMulti
+        const { shifts } = isMulti
           ? computeSingleDayShiftsForDates(nextTasks, getDateRangeStrings(startDate, endDate))
-          : []
+          : { shifts: [] }
         const shiftMap = new Map(shifts.map((s) => [s.id, s]))
 
         if (typeof window !== "undefined") {
@@ -2872,9 +2996,13 @@ export default function NewCalendarPage() {
                         onDragStart={(e) => {
                           e.stopPropagation()
                           e.dataTransfer.setData("text/plain", task.id)
+                          dragGrabColOffsetRef.current = 0
+                          draggedTaskRef.current = task
                           setDraggedTask(task)
                         }}
                         onDragEnd={() => {
+                          draggedTaskRef.current = null
+                          dragGrabColOffsetRef.current = 0
                           setDraggedTask(null)
                           setDropTarget(null)
                         }}
@@ -3042,18 +3170,31 @@ export default function NewCalendarPage() {
                         onDragStart={(e) => {
                           e.stopPropagation()
                           e.dataTransfer.setData("text/plain", item.task.id)
+                          // Preserve the exact day column offset where the user grabbed this multi-day card
+                          const rect = e.currentTarget.getBoundingClientRect()
+                          const relX = Math.max(0, Math.min(0.9999, (e.clientX - rect.left) / rect.width))
+                          const localColOffset = Math.floor(relX * item.colSpan)
+                          const preWeekDays =
+                            item.task.start_date < weekStartStr
+                              ? getDaysDifference(item.task.start_date, weekStartStr)
+                              : 0
+                          dragGrabColOffsetRef.current = preWeekDays + localColOffset
+                          draggedTaskRef.current = item.task
                           setDraggedTask(item.task)
                         }}
                         onDragEnd={() => {
+                          draggedTaskRef.current = null
+                          dragGrabColOffsetRef.current = 0
                           setDraggedTask(null)
                           setDropTarget(null)
                         }}
                         onDragOver={(e) => {
-                          if (!draggedTask) return
+                          const activeDragged = draggedTaskRef.current || draggedTask
+                          if (!activeDragged) return
                           e.stopPropagation()
-                          if (draggedTask.id === item.task.id) {
+                          if (activeDragged.id === item.task.id) {
                             const { targetDateStr, targetSlot } = resolveSelfDropCell(e)
-                            const blocked = Boolean(getDropPlacement(draggedTask, targetDateStr, targetSlot).collidingMulti)
+                            const blocked = Boolean(getDropPlacement(activeDragged, targetDateStr, targetSlot).collidingMulti)
                             e.preventDefault()
                             e.dataTransfer.dropEffect = blocked ? "none" : "move"
                             const key = `${targetDateStr}_${targetSlot}`
@@ -3064,10 +3205,11 @@ export default function NewCalendarPage() {
                           }
                         }}
                         onDrop={(e) => {
-                          if (!draggedTask) return
+                          const activeDragged = draggedTaskRef.current || draggedTask
+                          if (!activeDragged) return
                           e.preventDefault()
                           e.stopPropagation()
-                          if (draggedTask.id === item.task.id) {
+                          if (activeDragged.id === item.task.id) {
                             const { targetDateStr, targetSlot } = resolveSelfDropCell(e)
                             handleDropTask(targetDateStr, targetSlot)
                           }
@@ -3267,8 +3409,9 @@ export default function NewCalendarPage() {
                                   }
                                 }}
                                 onDragOver={(e) => {
-                                  if (loading || !draggedTask) return
-                                  const blocked = Boolean(getDropPlacement(draggedTask, dateStr, timeItem.slot).collidingMulti)
+                                  const activeDragged = draggedTaskRef.current || draggedTask
+                                  if (loading || !activeDragged) return
+                                  const blocked = Boolean(getDropPlacement(activeDragged, dateStr, timeItem.slot).collidingMulti)
                                   e.preventDefault()
                                   e.dataTransfer.dropEffect = blocked ? "none" : "move"
                                   if (dropTarget !== cellKey) setDropTarget(cellKey)
